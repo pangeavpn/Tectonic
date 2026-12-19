@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -661,6 +662,68 @@ func TestTooManyLanesRetiresTheOldest(t *testing.T) {
 	}
 	if err := waitErr(t, first.l); err != nil {
 		t.Fatalf("oldest lane ended with %v, want a clean retire", err)
+	}
+}
+
+// deafConn stops reading once deaf is set: what arrives after that is
+// never seen, as a client that stops reading its socket.
+type deafConn struct {
+	net.Conn
+	deaf   atomic.Bool
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *deafConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if c.deaf.Load() {
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	return n, err
+}
+
+func (c *deafConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// A client that keeps joining lanes and never reads again leaves each
+// retired lane unable to finish. Those count against the session's lanes:
+// past as many retiring lanes as live ones, the oldest are closed, well
+// before their linger would have ended them.
+func TestRetiringLanesAreCountedAgainstTheCap(t *testing.T) {
+	const maxLanes = 1
+	ts := newTestServer(t, func(c *Config) { c.MaxLanes, c.MaxLanesCellular = maxLanes, maxLanes })
+	cfg := ts.dialCfg(t)
+	deafDial := func() *client {
+		dc := &deafConn{closed: make(chan struct{})}
+		c := cfg
+		c.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			dc.Conn = conn
+			return dc, nil
+		}
+		cl := dial(t, c)
+		cl.welcome(t)
+		dc.deaf.Store(true)
+		return cl
+	}
+	w, _ := deafDial().l.Welcome()
+	cfg.Join, cfg.SessionID = true, w.SessionID
+	for range 9 {
+		deafDial()
+	}
+	limit := 2*maxLanes + laneSlack
+	deadline := time.Now().Add(3 * time.Second) // well inside the 10 s linger
+	for ts.Stats().Lanes > limit {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d lanes open on one session after ten joins, want at most %d", ts.Stats().Lanes, limit)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 

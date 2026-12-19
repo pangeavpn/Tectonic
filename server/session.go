@@ -281,9 +281,28 @@ func (ss *session) add(l *lane.Lane, maxLanes int) bool {
 			}
 		}
 	}
+	// Retiring lanes count too. One whose peer has stopped reading never
+	// finishes retiring: its writer waits on a full socket, so its linger
+	// never starts. Each holds a descriptor and its buffers, and a client
+	// that joined again and again without reading would pile them up.
+	// Past as many retiring lanes as live ones, the oldest are closed.
+	var stuck []*lane.Lane
+	if extra := len(ss.lanes) - (2*maxLanes + laneSlack); extra > 0 {
+		for _, li := range ss.lanes {
+			if len(stuck) == extra {
+				break
+			}
+			if li.l.Retiring() {
+				stuck = append(stuck, li.l)
+			}
+		}
+	}
 	ss.mu.Unlock()
 	if victim != nil {
 		victim.Retire()
+	}
+	for _, l := range stuck {
+		l.Close()
 	}
 	return true
 }
