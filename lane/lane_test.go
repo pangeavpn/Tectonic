@@ -159,6 +159,21 @@ func TestLoginFailure(t *testing.T) {
 }
 
 func TestRetireDrainsAndClosesCleanly(t *testing.T) {
+	testRetireDrainsAndClosesCleanly(t)
+}
+
+// Without TCP_NOTSENT_LOWAT a lane holds DATA while its window of
+// unconfirmed bytes is full, and only a PONG opens it. The peer sends none
+// once it has drained and closed its side, so a retiring lane that waited
+// on its window stood still until its linger ran out and lost the rest of
+// its queue. Windows always runs this way; CI does not, so it is forced.
+func TestRetireDrainsWithoutNotSentLowat(t *testing.T) {
+	withoutNotSentLowat = true
+	t.Cleanup(func() { withoutNotSentLowat = false })
+	testRetireDrainsAndClosesCleanly(t)
+}
+
+func testRetireDrainsAndClosesCleanly(t *testing.T) {
 	sink := newSink()
 	retired := make(chan struct{}, 1)
 	n := newTestNode(t, func(n *testNode) {

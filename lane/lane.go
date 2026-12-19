@@ -212,6 +212,10 @@ const (
 	limitNap = 2 * time.Millisecond
 )
 
+// withoutNotSentLowat has new lanes run as they do on Windows, without
+// TCP_NOTSENT_LOWAT, where every system has it. Tests set it.
+var withoutNotSentLowat bool
+
 // Handler receives a lane's events. Every callback runs on the lane's reader
 // goroutine, so a slow callback delays that lane's later frames, never
 // another lane's.
@@ -498,7 +502,7 @@ func New(conn net.Conn, r io.Reader, opts Options) *Lane {
 	if sc, ok := opts.Raw.(syscall.Conn); ok {
 		if rc, err := sc.SyscallConn(); err == nil {
 			l.rc = rc
-			l.lowat = setNotSentLowat(rc, notSentLowat)
+			l.lowat = !withoutNotSentLowat && setNotSentLowat(rc, notSentLowat)
 			if ti, ok := readTCPInfo(rc); ok {
 				l.hasTCPInfo.Store(true)
 				if l.lowat {
@@ -1365,8 +1369,12 @@ func (l *Lane) writeLoop() error {
 			}
 		}
 		// Without TCP_NOTSENT_LOWAT, DATA waits while the window of
-		// unconfirmed bytes is full; control frames still go.
-		gated := !l.lowat && !l.closing && len(l.data) > 0 && !l.windowOpen()
+		// unconfirmed bytes is full; control frames still go. A retiring
+		// lane does not wait: only a PONG opens the window, and the peer
+		// sends none once it has drained and closed its side, which it
+		// may do while this side still has DATA queued. The lane takes no
+		// new DATA by then, so what is left goes to the socket as it is.
+		gated := !l.lowat && !l.closing && !l.retiring && len(l.data) > 0 && !l.windowOpen()
 		if gated && !tail && len(l.ctrl) == 0 && len(l.small) == 0 && !l.needCoverPing() {
 			l.mu.Unlock()
 			select {
