@@ -154,7 +154,7 @@ func TestServeDefaultCertNameFlag(t *testing.T) {
 		if leaf.Subject.CommonName != tc.want || !slices.Equal(leaf.DNSNames, []string{tc.want}) {
 			t.Errorf("%v: the probe was shown subject %q, DNS names %q; want %q", tc.args, leaf.Subject.CommonName, leaf.DNSNames, tc.want)
 		}
-		syscall.Kill(os.Getpid(), syscall.SIGTERM)
+		raise(t, syscall.SIGTERM)
 		select {
 		case err := <-done:
 			if err != nil {

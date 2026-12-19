@@ -86,6 +86,12 @@ Run a command with -h for its flags.
 `)
 }
 
+// notifySignals has c receive the signals serve acts on. Tests on Windows,
+// where a process cannot signal itself, deliver them to c themselves.
+var notifySignals = func(c chan<- os.Signal) {
+	signal.Notify(c, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM)
+}
+
 func serve(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	listen := fs.String("listen", ":443", "TCP address to listen on")
@@ -228,7 +234,7 @@ func serve(args []string) error {
 	}
 
 	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM)
+	notifySignals(sigs)
 	stopped := make(chan struct{})
 	go func() {
 		for sig := range sigs {

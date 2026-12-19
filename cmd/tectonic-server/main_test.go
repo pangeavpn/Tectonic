@@ -135,9 +135,9 @@ func TestServeIssuePin(t *testing.T) {
 	}
 
 	// SIGHUP reloads; SIGTERM shuts down cleanly.
-	syscall.Kill(os.Getpid(), syscall.SIGHUP)
+	raise(t, syscall.SIGHUP)
 	time.Sleep(50 * time.Millisecond)
-	syscall.Kill(os.Getpid(), syscall.SIGTERM)
+	raise(t, syscall.SIGTERM)
 	select {
 	case err := <-done:
 		if err != nil {
