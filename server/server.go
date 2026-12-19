@@ -309,9 +309,15 @@ func (s *Server) Serve(l net.Listener) error {
 			if s.isClosed() {
 				return ErrServerClosed
 			}
+			// Running out of descriptors (EMFILE, ENFILE) passes once
+			// lanes close, so it is waited out as http.Server waits it
+			// out; returning would end the node over a busy minute.
 			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
+			if errors.As(err, &ne) && (ne.Timeout() || ne.Temporary()) {
 				delay = min(max(2*delay, 5*time.Millisecond), time.Second)
+				if !ne.Timeout() {
+					s.log.Warn("accept failed; retrying", "err", err, "in", delay)
+				}
 				time.Sleep(delay)
 				continue
 			}

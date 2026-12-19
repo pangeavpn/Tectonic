@@ -16,9 +16,11 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -724,6 +726,41 @@ func TestRetiringLanesAreCountedAgainstTheCap(t *testing.T) {
 			t.Fatalf("%d lanes open on one session after ten joins, want at most %d", ts.Stats().Lanes, limit)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// emfileListener fails its first Accept as accept4 does when the process
+// is out of file descriptors.
+type emfileListener struct {
+	net.Listener
+	failed atomic.Bool
+}
+
+func (l *emfileListener) Accept() (net.Conn, error) {
+	if !l.failed.Swap(true) {
+		return nil, &net.OpError{Op: "accept", Net: "tcp", Err: os.NewSyscallError("accept4", syscall.EMFILE)}
+	}
+	return l.Listener.Accept()
+}
+
+// A node out of descriptors waits until lanes close and gives some back,
+// as http.Server does, rather than returning from Serve, which ended
+// tectonic-server.
+func TestServeRidesOutRunningOutOfDescriptors(t *testing.T) {
+	ts := newTestServer(t, nil)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan error, 1)
+	go func() { served <- ts.Serve(&emfileListener{Listener: ln}) }()
+	cfg := ts.dialCfg(t)
+	cfg.Addr = ln.Addr().String()
+	dial(t, cfg).welcome(t)
+	select {
+	case err := <-served:
+		t.Fatalf("Serve returned %v", err)
+	default:
 	}
 }
 
