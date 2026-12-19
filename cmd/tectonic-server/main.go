@@ -229,6 +229,7 @@ func serve(args []string) error {
 
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM)
+	stopped := make(chan struct{})
 	go func() {
 		for sig := range sigs {
 			if sig == syscall.SIGHUP {
@@ -248,6 +249,7 @@ func serve(args []string) error {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			srv.Shutdown(ctx)
 			cancel()
+			close(stopped)
 			return
 		}
 	}()
@@ -260,6 +262,10 @@ func serve(args []string) error {
 	if err := srv.Serve(ln); !errors.Is(err, server.ErrServerClosed) {
 		return err
 	}
+	// Shutdown closes the listener first, so Serve returns before the
+	// sessions have been told. Returning then ended the process, and the
+	// clients never got their CLOSE.
+	<-stopped
 	return nil
 }
 
