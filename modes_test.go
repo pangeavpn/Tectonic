@@ -511,6 +511,12 @@ func (r *modeRig) dial() (sched.PoolLane, error) {
 	r.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	return r.dialWith(ctx)
+}
+
+// dialWith is dial under the caller's own context.
+func (r *modeRig) dialWith(ctx context.Context) (sched.PoolLane, error) {
+	r.t.Helper()
 	var taken []byte
 	l, err := r.d.dial(ctx, sched.DialRequest{
 		Reason: "first",
@@ -1021,6 +1027,63 @@ func TestModeDoesNotRetryABlockedCoverDomain(t *testing.T) {
 	r.d.mu.Unlock()
 	r.mustDial()
 	r.wantSent(modeCover, modeBorrowed, modeBorrowed, modeCover, modeBorrowed)
+}
+
+// A search the caller gives up on, as the pool does when the session ends,
+// learns nothing: its attempts never heard back only because they were not
+// given the time. Before, it kept the cover domain off the network for six
+// hours and the node's address for minutes, in the store every Conn shares.
+func TestModeASearchGivenUpOnBlocksNothing(t *testing.T) {
+	r := newModeRig(t, nil)
+	r.d.stallMin = 100 * time.Millisecond
+	for _, name := range []string{modeCover, modeBorrowed, ""} {
+		r.net.rules[name] = sniDrop
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	stop := time.AfterFunc(600*time.Millisecond, cancel)
+	defer stop.Stop()
+	if _, err := r.dialWith(ctx); err == nil {
+		t.Fatal("logged in through a network that answers nothing")
+	}
+	r.wantSent(modeCover, modeBorrowed, "")
+	vs := r.modes.(VerdictStore)
+	for _, key := range []string{r.d.ownVerdict(), r.d.quietVerdict()} {
+		if until := vs.Verdict(modeNetwork, key); !until.IsZero() {
+			t.Fatalf("a search given up on left the verdict %q until %v", key, until)
+		}
+	}
+	// The network answers now: the next search starts from Own again, on
+	// this Conn and on the next.
+	r.net.mu.Lock()
+	clear(r.net.rules)
+	r.net.mu.Unlock()
+	d, err := newDialer(r.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.d = d
+	r.mustDial()
+	r.wantSent(modeCover, modeBorrowed, "", modeCover)
+	r.wantRemembered(SNIOwn)
+}
+
+// Nor does a dial in a mode already settled: two given up on would have
+// counted as the mode failing and had it worked out again from Own.
+func TestModeDialsGivenUpOnKeepTheMode(t *testing.T) {
+	r := newModeRig(t, nil)
+	r.modes.SetMode(modeNetwork, Choice{Mode: SNIBorrowed, Name: modeBorrowed, Cover: modeCover, At: time.Now()})
+	r.net.rules[modeBorrowed] = sniDrop
+	for range modeFailLimit {
+		ctx, cancel := context.WithCancel(context.Background())
+		stop := time.AfterFunc(200*time.Millisecond, cancel)
+		_, err := r.dialWith(ctx)
+		stop.Stop()
+		cancel()
+		if err == nil {
+			t.Fatal("logged in through a name that is dropped")
+		}
+	}
+	r.wantRemembered(SNIBorrowed)
 }
 
 // A network that is simply down blocks nothing: Own stays on the list.

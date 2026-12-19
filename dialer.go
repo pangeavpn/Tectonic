@@ -470,7 +470,9 @@ func (d *dialer) dial(ctx context.Context, req sched.DialRequest) (sched.PoolLan
 			cfg.ECHConfigList = rejected.RetryConfigList
 			l, err = lane.Dial(ctx, cfg)
 		}
-		d.watch(l, err, lane.CDN, Choice{}, network)
+		if err == nil || !abandoned(ctx) {
+			d.watch(l, err, lane.CDN, Choice{}, network)
+		}
 		return poolLane(l, err)
 	}
 
@@ -485,8 +487,22 @@ func (d *dialer) dial(ctx context.Context, req sched.DialRequest) (sched.PoolLan
 	cfg.Addr = addr
 	l, err := lane.Dial(ctx, cfg)
 	d.release(l, err, release)
-	d.watch(l, err, lane.Direct, c, network)
+	if err == nil || !abandoned(ctx) {
+		d.watch(l, err, lane.Direct, c, network)
+	}
 	return poolLane(l, err)
+}
+
+// abandoned reports whether a dial's caller gave up on it: the pool
+// closed and cancelled the dial, as it does when the session ends or the
+// daemon stops waiting for it, rather than the dial running out of time.
+// A dial cut short so says nothing about the network. Nothing is learned
+// from one: the verdicts and the remembered mode outlive the dialer in the
+// store the process shares, so one cancelled search would otherwise keep
+// the cover domain off the network for hours and the node's address for
+// minutes, and two cancelled dials would forget a mode that works.
+func abandoned(ctx context.Context) bool {
+	return errors.Is(ctx.Err(), context.Canceled)
 }
 
 // release gives a lane's address back once the lane has ended, or at once
@@ -936,6 +952,7 @@ func (d *dialer) tryModes(ctx context.Context, req sched.DialRequest, network st
 	if len(cands) == 0 {
 		return nil, errNoModes
 	}
+	caller := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel() // stops the attempts that are still connecting
 	// Every attempt goes to the same address: the first races the node's addresses, and the one that
@@ -981,7 +998,12 @@ func (d *dialer) tryModes(ctx context.Context, req sched.DialRequest, network st
 		for _, loser := range losers {
 			s.discard(loser)
 		}
-		d.blocked(network, attempts, won, hello, cut)
+		// An attempt still open when the caller gave up never heard back
+		// only because it was not given the time.
+		learn := won != nil || !abandoned(caller)
+		if learn {
+			d.blocked(network, attempts, won, hello, cut)
+		}
 		release := s.taken()
 		if release != nil {
 			d.release(l, nil, release)
@@ -990,7 +1012,9 @@ func (d *dialer) tryModes(ctx context.Context, req sched.DialRequest, network st
 			if release != nil {
 				release(false) // nothing opened; release is spent once
 			}
-			d.outcome(false, lane.Direct, Choice{}, network)
+			if learn {
+				d.outcome(false, lane.Direct, Choice{}, network)
+			}
 			return nil, fmt.Errorf("tectonic: no SNI mode logged in: %w", errors.Join(errs...))
 		}
 		d.log.Info("SNI mode chosen for network", "mode", won.c.Mode, "sni", won.c.Name, "network", network)
