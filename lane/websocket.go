@@ -46,6 +46,37 @@ const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 // Chrome version whose ClientHello uTLS imitates.
 const ChromeUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
 
+// wsResponseLimit is the most a WebSocket upgrade response may take, as
+// Chrome stops reading response headers at 256 KiB.
+const wsResponseLimit = 256 << 10
+
+var errWSResponseTooLong = errors.New("response headers too long")
+
+// cappedReader reads at most left bytes, until it is lifted.
+type cappedReader struct {
+	r      io.Reader
+	left   int64
+	lifted bool
+}
+
+func (c *cappedReader) Read(p []byte) (int, error) {
+	if c.lifted {
+		return c.r.Read(p)
+	}
+	if c.left <= 0 {
+		return 0, errWSResponseTooLong
+	}
+	if int64(len(p)) > c.left {
+		p = p[:c.left]
+	}
+	n, err := c.r.Read(p)
+	c.left -= int64(n)
+	return n, err
+}
+
+// lift ends the cap. The caller does so before anything else reads.
+func (c *cappedReader) lift() { c.lifted = true }
+
 func wsAccept(key string) string {
 	h := sha1.Sum([]byte(key + wsGUID))
 	return base64.StdEncoding.EncodeToString(h[:])
@@ -83,12 +114,19 @@ func clientWebSocket(conn net.Conn, host, path, userAgent string) (*wsConn, stri
 		return nil, "", err
 	}
 
-	br := bufio.NewReaderSize(conn, readBufferSize)
+	// http.ReadResponse holds a header line however long it runs, so a CDN
+	// edge, or anything the device trusts for the CDN's name, could answer
+	// with one that never ends and have every byte of it kept. The response
+	// is read under Chrome's own cap on response headers; the frames after
+	// it are not.
+	capped := &cappedReader{r: conn, left: wsResponseLimit}
+	br := bufio.NewReaderSize(capped, readBufferSize)
 	req, _ := http.NewRequest(http.MethodGet, "https://"+host+path, nil)
 	resp, err := http.ReadResponse(br, req)
 	if err != nil {
 		return nil, "", fmt.Errorf("lane: websocket handshake: %w", err)
 	}
+	capped.lift()
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusSwitchingProtocols {
 		return nil, "", fmt.Errorf("lane: websocket handshake: status %s", resp.Status)
