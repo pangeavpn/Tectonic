@@ -764,6 +764,77 @@ func TestServeRidesOutRunningOutOfDescriptors(t *testing.T) {
 	}
 }
 
+// stallListener hands out connections whose writes block once stall is
+// set, until they are closed: a client that has stopped reading, with its
+// socket full.
+type stallListener struct {
+	net.Listener
+	stall atomic.Bool
+}
+
+type stallConn struct {
+	net.Conn
+	l      *stallListener
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (l *stallListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &stallConn{Conn: c, l: l, closed: make(chan struct{})}, nil
+}
+
+func (c *stallConn) Write(p []byte) (int, error) {
+	if c.l.stall.Load() {
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *stallConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// Shutdown tells every session at once and keeps to its deadline. It told
+// them one after another, two seconds for each whose CLOSE could not go
+// out, whatever ctx allowed.
+func TestShutdownKeepsToItsDeadline(t *testing.T) {
+	ts := newTestServer(t, nil)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sl := &stallListener{Listener: ln}
+	go ts.Serve(sl)
+	for range 4 {
+		cfg := ts.dialCfg(t) // a credential each: a session each
+		cfg.Addr = ln.Addr().String()
+		dial(t, cfg).welcome(t)
+	}
+	if n := ts.Stats().Sessions; n != 4 {
+		t.Fatalf("%d sessions, want 4", n)
+	}
+	sl.stall.Store(true)
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err = ts.Shutdown(ctx)
+	if took := time.Since(start); took > 1500*time.Millisecond {
+		t.Fatalf("Shutdown under a 500 ms deadline took %v", took.Round(time.Millisecond))
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Shutdown returned %v, want the deadline", err)
+	}
+	if n := ts.Stats().Sessions; n != 0 {
+		t.Fatalf("%d sessions left after Shutdown", n)
+	}
+}
+
 // writerFunc lets a function stand in for an io.Writer.
 type writerFunc func([]byte)
 

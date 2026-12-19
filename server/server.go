@@ -422,8 +422,10 @@ func (s *Server) Stats() Stats {
 // closed or ctx ends.
 func (s *Server) Shutdown(ctx context.Context) error {
 	sessions := s.stop()
+	// Every session is told at once: one at a time, a node whose clients
+	// had stopped reading took two seconds each, whatever ctx allowed.
 	for _, ss := range sessions {
-		ss.close(wire.CloseShutdown)
+		go ss.close(wire.CloseShutdown)
 	}
 	cerr := s.cover.shutdown(ctx)
 	for _, ss := range sessions {

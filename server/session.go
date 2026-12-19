@@ -437,11 +437,16 @@ func (ss *session) close(reason wire.CloseReason) {
 		li.l.Close()
 	}
 	if sent {
-		// Let CLOSE go out before the session's lanes are torn down.
+		// Let CLOSE go out before the session's lanes are torn down, for
+		// two seconds in all.
+		wait := time.NewTimer(2 * time.Second)
+		defer wait.Stop()
+	lanes:
 		for _, li := range lanes {
 			select {
 			case <-li.l.Done():
-			case <-time.After(2 * time.Second):
+			case <-wait.C:
+				break lanes
 			}
 		}
 	}
