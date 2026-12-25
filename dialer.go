@@ -144,7 +144,8 @@ type dialer struct {
 	directFails   int
 	cdnFails      int
 	onCDN         bool
-	unlistedOK    int // CDN lanes whose certificate was good only without Chrome's trust anchors
+	unlistedOK    int  // CDN lanes whose certificate was good only without Chrome's trust anchors
+	provenCDN     bool // onCDN when a lane last logged in
 	lastDirectTry time.Time
 	modeFails     int
 	// ownBlocked and quiet are, per network, until when the cover domain
@@ -367,10 +368,18 @@ func (d *dialer) setNetwork(network string, cellular bool) bool {
 	if changed {
 		d.modeFails = 0
 		// A new network may not block what the old one did.
-		d.directFails, d.onCDN = 0, false
+		d.directFails, d.onCDN, d.provenCDN = 0, false, false
 	}
 	d.network, d.cellular = network, cellular
 	return changed
+}
+
+// networkReturned has the next lane go by the carrier the last one logged in on: the dials that
+// failed while the network was away say nothing about which of the two works on it.
+func (d *dialer) networkReturned() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.directFails, d.cdnFails, d.onCDN = 0, 0, d.provenCDN
 }
 
 func (d *dialer) state() (string, Choice) {
@@ -728,7 +737,7 @@ func (d *dialer) outcome(ok bool, carrier lane.Carrier, c Choice, network string
 	d.learnLocked(network)
 	if carrier == lane.CDN {
 		if ok {
-			d.cdnFails = 0
+			d.cdnFails, d.provenCDN = 0, d.onCDN
 		} else if d.cdnFails++; d.cdnFails >= directFailLimit {
 			// The CDN is failing too: try direct again.
 			d.cdnFails, d.directFails, d.onCDN = 0, 0, false
@@ -741,7 +750,7 @@ func (d *dialer) outcome(ok bool, carrier lane.Carrier, c Choice, network string
 		if d.onCDN {
 			d.log.Info("direct lanes work again; leaving the CDN")
 		}
-		d.directFails, d.onCDN, d.modeFails = 0, false, 0
+		d.directFails, d.onCDN, d.provenCDN, d.modeFails = 0, false, false, 0
 		// A direct lane that logged in says nothing on this network
 		// intercepts TLS: its login is bound to the TLS it ran over, and
 		// only the node can answer one bound to a session of its own. So

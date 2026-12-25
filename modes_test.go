@@ -1140,6 +1140,64 @@ func TestModeDialsGivenUpOnKeepTheAddress(t *testing.T) {
 	}
 }
 
+// An outage's failures turn the client to the CDN and back, and say nothing about either. Once the
+// network is back, lanes go by the carrier the last one logged in on.
+func TestTheCarrierOutlivesAnOutage(t *testing.T) {
+	for _, carrier := range []lane.Carrier{lane.Direct, lane.CDN} {
+		for fails := range 2*directFailLimit + 1 {
+			r := newModeRig(t, func(cfg *Config) {
+				cfg.Profile.CDN = &CDNRoute{Host: "edge.cdn.test", Path: "/socket", Edge: "127.0.0.1:9"}
+			})
+			report := func(ok bool, by lane.Carrier) { r.d.outcome(ok, by, Choice{}, modeNetwork) }
+			now := func() lane.Carrier {
+				if got, _ := r.d.state(); got == lane.CDN.String() {
+					return lane.CDN
+				}
+				return lane.Direct
+			}
+			r.d.lastDirectTry = time.Now()
+			if carrier == lane.CDN {
+				for range directFailLimit {
+					report(false, lane.Direct)
+				}
+			}
+			report(true, carrier)
+			for range fails {
+				report(false, now())
+			}
+			if fails == directFailLimit && now() == carrier {
+				t.Fatalf("%v: still the carrier after %d failures, so the outage shows nothing", carrier, fails)
+			}
+			r.d.networkReturned()
+			if got := now(); got != carrier {
+				t.Fatalf("%v after an outage of %d failures, want %v", got, fails, carrier)
+			}
+			// They count for nothing afterwards either.
+			report(false, carrier)
+			if got := now(); got != carrier {
+				t.Fatalf("one failure after an outage of %d turned %v to %v", fails, carrier, got)
+			}
+		}
+	}
+}
+
+// Another network is another matter: what worked on the last says nothing about it.
+func TestTheCarrierIsTheNetworks(t *testing.T) {
+	r := newModeRig(t, func(cfg *Config) {
+		cfg.Profile.CDN = &CDNRoute{Host: "edge.cdn.test", Path: "/socket", Edge: "127.0.0.1:9"}
+	})
+	r.d.lastDirectTry = time.Now()
+	for range directFailLimit {
+		r.d.outcome(false, lane.Direct, Choice{}, modeNetwork)
+	}
+	r.d.outcome(true, lane.CDN, Choice{}, modeNetwork)
+	r.d.setNetwork("another", false)
+	r.d.networkReturned()
+	if got, _ := r.d.state(); got != lane.Direct.String() {
+		t.Fatalf("carrier %q on a network where nothing has failed, want direct", got)
+	}
+}
+
 // A network that is simply down blocks nothing: Own stays on the list.
 func TestModeDownNetworkBlocksNothing(t *testing.T) {
 	r := newModeRig(t, nil)

@@ -428,6 +428,15 @@ func (c *Conn) SetNetwork(network string, cellular bool) {
 	}
 }
 
+// NetworkReturned tells the client that the network it is on went and has come back, or that the device
+// slept: its lanes are most likely dead, so the session moves onto new ones at once, as SetNetwork has
+// it do on another network. The client keeps what it has learned about this one, and new lanes go by the
+// carrier the last one logged in on, whatever has failed since.
+func (c *Conn) NetworkReturned() {
+	c.d.networkReturned()
+	c.pool.NetworkChanged()
+}
+
 // Stats is a snapshot of the client.
 type Stats struct {
 	Lanes     int
