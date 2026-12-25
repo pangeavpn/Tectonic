@@ -105,7 +105,8 @@ func (s *Server) startLane(conn, raw net.Conn, r io.Reader, h wire.Hello) bool {
 			Lost: func(l *lane.Lane, lost wire.Lost) { src.Lost(lost.Index, lost.Counter, lost.Count, l.BaseRTT()) },
 			// Nothing more will arrive on the lane, so the packets other
 			// lanes deliver no longer wait for it.
-			End: func(*lane.Lane) { src.Close() },
+			End:  func(*lane.Lane) { src.Close() },
+			Idle: func(*lane.Lane) { src.Flush() },
 			Retire: func(*lane.Lane) {
 				ss.refresh()
 			},
@@ -169,7 +170,9 @@ func (s *Server) attach(h wire.Hello) (*session, error) {
 	ss.joined.Store(time.Now().UnixNano())
 	ss.sched.Redundant = h.Redundant()
 	ss.limit.Latency = h.Redundant()
-	ss.reseq = sched.NewResequencer(func(pkt []byte) { udp.Write(pkt) })
+	toWG := newWGWriter(udp)
+	ss.reseq = sched.NewResequencer(toWG.put)
+	ss.reseq.Flush = toWG.flush
 	if h.Redundant() {
 		ss.reseq.Small = sched.RedundantMaxSize
 	}

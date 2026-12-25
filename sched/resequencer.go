@@ -121,6 +121,11 @@ type Resequencer struct {
 	// Small, if above DupMaxSize, is the size up to which packets go on as they arrive: gaming
 	// mode copies them onto two lanes, so one waiting for a stalled lane's packets wastes its copy.
 	Small int
+	// Flush, if set, is called once deliver has been given all there is for now: by Source.Flush at
+	// the end of a burst, and after the timer or a closing lane has let packets go. It is called
+	// without the Resequencer's lock, so a deliver that only gathers packets, for Flush to send
+	// together, never makes one lane wait while another's are sent. Set it before the first Push.
+	Flush func()
 
 	deliver func(pkt []byte)
 
@@ -292,6 +297,15 @@ func (s *Source) Push(pkt []byte, rtt time.Duration) {
 	r.regap(f, true)
 }
 
+// Flush says that everything the lane has received so far has been pushed.
+func (s *Source) Flush() { s.r.flushed() }
+
+func (r *Resequencer) flushed() {
+	if r.Flush != nil {
+		r.Flush()
+	}
+}
+
 // Lost takes the sender's word, received on a lane whose round trip is rtt,
 // that it dropped count packets of the key idx from counter ctr on and will
 // never send them. They keep their places in the order, so the packets
@@ -377,6 +391,7 @@ func (r *Resequencer) oldestWaiting() *reflow {
 // packet waits for it again.
 func (s *Source) Close() {
 	r := s.r
+	defer r.flushed()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if s.closed {
@@ -407,6 +422,7 @@ func (r *Resequencer) Stats() ResequencerStats {
 
 // Close drops anything held and stops delivering.
 func (r *Resequencer) Close() {
+	defer r.flushed()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.closed = true
@@ -626,6 +642,7 @@ func (r *Resequencer) quiet(fi int) bool {
 // before it, and gives up on the gaps between them. A packet at the front
 // that has waited out the short hold goes too if the lanes are quiet.
 func (r *Resequencer) expire() {
+	defer r.flushed()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.timerAt = time.Time{}

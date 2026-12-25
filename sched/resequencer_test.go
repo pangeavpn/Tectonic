@@ -481,6 +481,60 @@ func TestResequencerCloseStopsDelivery(t *testing.T) {
 	}
 }
 
+// Whatever hands packets on is followed by a Flush, outside the lock: the
+// end of a burst, the timer, a lane that closes, and the Resequencer's end.
+func TestResequencerFlushesWhatItDelivers(t *testing.T) {
+	var s sink
+	r := NewResequencer(s.deliver)
+	flushed := make(chan []uint64, 16)
+	r.Flush = func() {
+		r.Stats() // takes the lock
+		flushed <- s.list()
+	}
+	expect := func(after string, want ...uint64) {
+		t.Helper()
+		select {
+		case got := <-flushed:
+			if !slices.Equal(got, want) {
+				t.Fatalf("%s: flushed with %v delivered, want %v", after, got, want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: no Flush", after)
+		}
+	}
+	a, b := r.Source(), r.Source()
+	a.Push(wgData(7, 0, big), rtt)
+	a.Push(wgData(7, 1, big), rtt)
+	if len(flushed) > 0 {
+		t.Fatal("flushed in the middle of a burst")
+	}
+	a.Flush()
+	expect("a burst", 0, 1)
+	b.Push(wgData(7, 3, big), 0) // 2 never comes
+	b.Flush()
+	expect("a held packet", 0, 1)
+	s.waitFor(t, []uint64{0, 1, 3})
+	select {
+	case got := <-flushed: // the short hold's end, which finds lane a was not quiet
+		if len(got) == 2 {
+			expect("the hold's end", 0, 1, 3)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the hold's end: no Flush")
+	}
+	a.Push(wgData(7, 5, big), time.Second)
+	a.Flush()
+	expect("another held packet", 0, 1, 3)
+	b.Close() // it was the lane that could have had 4
+	if len(flushed) == 0 {
+		t.Fatal("a lane's end: no Flush, short of the timer's")
+	}
+	expect("a lane's end", 0, 1, 3, 5)
+	a.Push(wgData(7, 6, big), rtt)
+	r.Close()
+	expect("the Resequencer's end", 0, 1, 3, 5, 6)
+}
+
 func TestResequencerConcurrentLanes(t *testing.T) {
 	// Three lanes deliver interleaved thirds of a stream concurrently, each
 	// in its own order; the output must be the whole stream, in order, with
