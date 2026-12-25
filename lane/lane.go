@@ -648,9 +648,9 @@ func (l *Lane) Send(pkt []byte) bool {
 		}
 	}
 	if len(pkt) <= l.urgent && !ka && len(l.small) < smallQueueMax {
-		l.small = append(l.small, append([]byte(nil), pkt...))
+		l.small = append(l.small, copyPacket(pkt))
 	} else {
-		l.data = append(l.data, append([]byte(nil), pkt...))
+		l.data = append(l.data, copyPacket(pkt))
 		l.dataAt = append(l.dataAt, now.UnixNano())
 	}
 	l.queued += n
@@ -1569,6 +1569,7 @@ func (l *Lane) writeLoop() error {
 				real++
 				dataBytes += len(p)
 				pkts++
+				freePacket(p) // the record has it
 			}
 			if len(l.small) == 0 {
 				l.small = l.small[:0:0]
@@ -1590,6 +1591,7 @@ func (l *Lane) writeLoop() error {
 				}
 				dataBytes += len(p)
 				pkts++
+				freePacket(p) // the record has it
 			}
 			if len(l.data) == 0 {
 				l.data, l.dataAt = l.data[:0:0], l.dataAt[:0:0]
