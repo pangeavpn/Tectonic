@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pangeavpn/tectonic"
 	"github.com/pangeavpn/tectonic/bench/link"
 )
 
@@ -47,7 +48,9 @@ var scenarios = []scenario{
 	{"clean", "throughput and bulk overhead on a clean 100 Mbit/s, 50 ms link", scClean},
 	{"loss", "throughput with 1% random loss", scLoss},
 	{"cap", "throughput under a 4 Mbit/s per-connection cap", scCap},
+	{"jitter", "throughput on links whose delay varies", scJitter},
 	{"latency", "ping inside the tunnel during a saturating download", scLatency},
+	{"uplink", "ping inside the tunnel during a saturating upload on a slow uplink", scUplink},
 	{"reset", "recovery from a reset lane", scReset},
 	{"interactive", "bandwidth overhead during interactive use", scInteractive},
 	{"game", "a 60 Hz game stream on a lossy 10 ms link", scGame},
@@ -323,6 +326,63 @@ func scCap(ctx context.Context, o opts) []row {
 	})
 }
 
+// --- Links whose delay varies (not a §13 target) ---
+
+// scJitter is throughput where the round trip wanders. A lane without
+// TCP_NOTSENT_LOWAT goes by the least round trip it has seen, so there its
+// PONGs are nearly always late, and a window cut too fine on that account
+// leaves the link idle.
+func scJitter(ctx context.Context, o opts) []row {
+	if kernel != nil {
+		return nil // netem's jitter reorders packets, which is another matter
+	}
+	var rows []row
+	for _, p := range []struct {
+		name string
+		lc   link.Config
+	}{
+		{"Wi-Fi (50 Mbit/s, 10 ms, 8 ms of jitter)", link.Config{Bandwidth: 50e6, RTT: 10 * time.Millisecond, Jitter: 8 * time.Millisecond, QueueBytes: 250_000, Seed: 19}},
+		{"Mobile (50 Mbit/s, 30 ms, 15 ms of jitter)", link.Config{Bandwidth: 50e6, RTT: 30 * time.Millisecond, Jitter: 15 * time.Millisecond, QueueBytes: 250_000, Seed: 23}},
+		{"Busy Wi-Fi (20 Mbit/s, 10 ms, 30 ms of jitter)", link.Config{Bandwidth: 20e6, RTT: 10 * time.Millisecond, Jitter: 30 * time.Millisecond, QueueBytes: 250_000, Seed: 29}},
+	} {
+		rows = append(rows, bulkRows(p.name, runBulk(ctx, o, p.lc))...)
+	}
+	return rows
+}
+
+// --- Latency beside an upload (not a §13 target) ---
+
+// scUplink is the case where queueing below a lane hurts most: a slow
+// uplink that an upload keeps full, as on many home connections. In
+// production only a Windows client's upload paces itself as the lanes here
+// do (see the README).
+func scUplink(ctx context.Context, o opts) []row {
+	lc := link.Config{Bandwidth: 5e6, RTT: 40 * time.Millisecond, QueueBytes: 150_000}
+	var rows []row
+	for _, v := range []struct {
+		name string
+		tr   transport
+		opts []clientOpt
+	}{
+		{"wireguard", tWireGuard, nil},
+		{"tectonic", tTectonic, nil},
+		{"tectonic, gaming mode", tTectonic, []clientOpt{func(c *tectonic.Config) { c.Redundant = true }}},
+	} {
+		if !o.selected(v.tr) {
+			continue
+		}
+		name := "Ping beside an upload (5 Mbit/s, 40 ms): " + v.name
+		idle, loaded, bps, err := measureLatency(ctx, o, v.tr, lc, true, v.opts...)
+		if err != nil {
+			rows = append(rows, failed(name, err)...)
+			continue
+		}
+		rows = append(rows, row{measurement: name, result: fmt.Sprintf("idle %v; loaded p50 %v, p95 %v; upload %s", idle.Round(time.Millisecond),
+			percentile(loaded, 0.5).Round(time.Millisecond), percentile(loaded, 0.95).Round(time.Millisecond), mbps(bps))})
+	}
+	return rows
+}
+
 // --- Latency under load: within 2× idle RTT ---
 
 func scLatency(ctx context.Context, o opts) []row {
@@ -332,7 +392,7 @@ func scLatency(ctx context.Context, o opts) []row {
 		if !o.selected(tr) {
 			continue
 		}
-		idle, loaded, err := measureLatency(ctx, o, tr, lc)
+		idle, loaded, _, err := measureLatency(ctx, o, tr, lc, false)
 		if err != nil {
 			rows = append(rows, failed("Latency under load: "+string(tr), err)...)
 			continue
@@ -351,15 +411,18 @@ func scLatency(ctx context.Context, o opts) []row {
 	return rows
 }
 
-func measureLatency(ctx context.Context, o opts, tr transport, lc link.Config) (time.Duration, []time.Duration, error) {
-	e, err := newEnv(ctx, tr, lc)
+// measureLatency pings through the tunnel, idle and then beside a download,
+// or an upload if up is set. It returns the median idle ping, the loaded
+// ones, and the transfer's rate while they were sent.
+func measureLatency(ctx context.Context, o opts, tr transport, lc link.Config, up bool, opts ...clientOpt) (time.Duration, []time.Duration, float64, error) {
+	e, err := newEnv(ctx, tr, lc, opts...)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, 0, err
 	}
 	defer e.Close()
 	p, err := newPinger(e)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, 0, err
 	}
 	defer p.Close()
 	var idle []time.Duration
@@ -370,14 +433,19 @@ func measureLatency(ctx context.Context, o opts, tr transport, lc link.Config) (
 		time.Sleep(50 * time.Millisecond)
 	}
 	if len(idle) == 0 {
-		return 0, nil, fmt.Errorf("no idle pings answered")
+		return 0, nil, 0, fmt.Errorf("no idle pings answered")
 	}
-	t, err := startDownload(ctx, e)
+	from := *e
+	if up { // an upload is a download by the other end
+		from.cli, from.srv, from.srvAddr = e.srv, e.cli, e.client.Addr
+	}
+	t, err := startDownload(ctx, &from)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, 0, err
 	}
 	defer t.Stop()
 	time.Sleep(o.warm)
+	b0, t0 := t.bytes.Load(), time.Now()
 	var loaded []time.Duration
 	lost := 0
 	end := time.Now().Add(o.dur)
@@ -390,10 +458,10 @@ func measureLatency(ctx context.Context, o opts, tr transport, lc link.Config) (
 		loaded = append(loaded, d)
 		time.Sleep(100 * time.Millisecond)
 	}
-	o.logf("%s latency: idle p50 %v, loaded p50 %v p95 %v, %d lost, download %s", tr,
-		percentile(idle, 0.5), percentile(loaded, 0.5), percentile(loaded, 0.95), lost,
-		mbps(float64(t.bytes.Load())*8/time.Since(t.started).Seconds()))
-	return percentile(idle, 0.5), loaded, nil
+	bps := float64(t.bytes.Load()-b0) * 8 / time.Since(t0).Seconds()
+	o.logf("%s latency: idle p50 %v, loaded p50 %v p95 %v, %d lost, transfer %s", tr,
+		percentile(idle, 0.5), percentile(loaded, 0.5), percentile(loaded, 0.95), lost, mbps(bps))
+	return percentile(idle, 0.5), loaded, bps, nil
 }
 
 // --- Recovery from a reset lane: no visible stall ---

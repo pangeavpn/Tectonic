@@ -15,7 +15,7 @@
 //     connection separately. Flows never share a bucket.
 //  3. Bottleneck: serialization at the link bandwidth through a drop-tail
 //     queue of QueueBytes.
-//  4. Propagation: a fixed one-way delay of RTT/2.
+//  4. Propagation: a one-way delay of RTT/2, plus Jitter's if it is set.
 //
 // Packets keep FIFO order within a flow and, after the bottleneck, within the
 // direction. The pipeline is computed arithmetically from packet arrival
@@ -65,6 +65,10 @@ const (
 	capBurstTime = 10 * time.Millisecond
 	// capBurstMinPackets is the floor on the bucket depth.
 	capBurstMinPackets = 2
+	// jitterStretch is how long one draw of the extra delay lasts, and
+	// jitterMost the largest a draw can be, in means.
+	jitterStretch = 30 * time.Millisecond
+	jitterMost    = 5
 )
 
 // GilbertElliott configures burst loss as a two-state Markov chain that
@@ -86,6 +90,10 @@ type Config struct {
 	Bandwidth int64
 	// RTT is the base round-trip time; each direction adds RTT/2.
 	RTT time.Duration
+	// Jitter is the mean extra delay each direction adds, as Wi-Fi and
+	// mobile links do when the radio is busy or a frame is sent again. It
+	// changes every jitterStretch and never reorders packets.
+	Jitter time.Duration
 	// Loss is the probability that any packet is dropped at random.
 	Loss float64
 	// Burst, if set, adds Gilbert–Elliott burst loss on top of Loss.
@@ -97,8 +105,8 @@ type Config struct {
 	// bandwidth-delay product (Bandwidth·RTT/8), but at least MinQueueBytes.
 	// It has no effect when Bandwidth is zero.
 	QueueBytes int
-	// Seed seeds the loss generators. The same seed gives each direction the
-	// same sequence of loss decisions.
+	// Seed seeds the loss and jitter generators. The same seed gives each
+	// direction the same sequence of loss decisions.
 	Seed int64
 	// MTU is the link MTU. Zero means DefaultMTU.
 	MTU int
@@ -195,6 +203,8 @@ func (c *Config) validate() error {
 		return errors.New("link: negative Bandwidth")
 	case c.RTT < 0:
 		return errors.New("link: negative RTT")
+	case c.Jitter < 0:
+		return errors.New("link: negative Jitter")
 	case c.PerConnRate < 0:
 		return errors.New("link: negative PerConnRate")
 	case c.QueueBytes < 0:

@@ -230,6 +230,38 @@ func TestBandwidth(t *testing.T) {
 	})
 }
 
+func TestJitter(t *testing.T) {
+	const n = 400
+	const rtt, jitter = 20 * time.Millisecond, 10 * time.Millisecond
+	l := newLink(t, Config{RTT: rtt, Jitter: jitter, Seed: 3})
+	sent := make([]time.Time, n)
+	arr := udpBlast(t, l, n, 64, func(i int) { // checks the order as well
+		sent[i] = time.Now()
+		time.Sleep(5 * time.Millisecond)
+	}, 200*time.Millisecond)
+	var sum time.Duration
+	seen := map[time.Duration]bool{}
+	for i, a := range arr {
+		if a.IsZero() {
+			t.Fatalf("datagram %d lost on a lossless link", i)
+		}
+		extra := a.Sub(sent[i]) - rtt/2
+		if extra < -2*time.Millisecond {
+			t.Fatalf("datagram %d took %v less than the link's delay", i, -extra)
+		}
+		sum += extra
+		seen[extra.Round(4*time.Millisecond)] = true
+	}
+	mean := sum / n
+	t.Logf("%v of extra delay on average, at %d levels", mean, len(seen))
+	if mean < jitter/3 || mean > 3*jitter {
+		t.Errorf("extra delay %v on average, want about %v", mean, jitter)
+	}
+	if len(seen) < 4 {
+		t.Errorf("the extra delay hardly varies: %d levels", len(seen))
+	}
+}
+
 func TestLoss(t *testing.T) {
 	const n = 3000
 	l := newLink(t, Config{Loss: 0.1, Seed: 1, RTT: 2 * time.Millisecond})

@@ -20,13 +20,18 @@ type direction struct {
 	idx int
 	to  *endpoint
 	rng *rand.Rand
+	// jitterRNG is a source of its own, so that jitter leaves the sequence
+	// of loss decisions as it is.
+	jitterRNG *rand.Rand
 
 	geBad bool // Gilbert–Elliott state
 
-	seq       uint64      // arrival counter, breaks release-time ties
-	shaped    pendingHeap // held by a per-flow shaper
-	busyUntil time.Time   // when the bottleneck finishes its backlog
-	wire      []inflight  // past the bottleneck, nondecreasing at
+	seq       uint64        // arrival counter, breaks release-time ties
+	shaped    pendingHeap   // held by a per-flow shaper
+	busyUntil time.Time     // when the bottleneck finishes its backlog
+	wire      []inflight    // past the bottleneck, nondecreasing at
+	jitter    time.Duration // the extra delay now, and
+	jitterEnd time.Time     // when the next is drawn
 	stats     DirStats
 
 	wake chan struct{}
@@ -54,6 +59,8 @@ func newDirection(l *Link, idx int, to *endpoint) *direction {
 		to:   to,
 		rng:  rand.New(rand.NewPCG(uint64(l.cfg.Seed), uint64(idx)+0x7465637465)),
 		wake: make(chan struct{}, 1),
+
+		jitterRNG: rand.New(rand.NewPCG(uint64(l.cfg.Seed), uint64(idx)+0x6a6974746572)),
 	}
 }
 
@@ -152,7 +159,26 @@ func (d *direction) bottleneckLocked(t time.Time, pkt []byte, m meta, f *flowSta
 		done = start.Add(txTime(len(pkt), bw))
 		d.busyUntil = done
 	}
-	d.wire = append(d.wire, inflight{at: done.Add(l.cfg.RTT / 2), pkt: pkt, meta: m, flow: f})
+	at := done.Add(l.cfg.RTT / 2)
+	if l.cfg.Jitter > 0 {
+		at = at.Add(d.jitterLocked(done))
+		if n := len(d.wire); n > 0 && at.Before(d.wire[n-1].at) {
+			at = d.wire[n-1].at // the delay fell; packets still keep their order
+		}
+	}
+	d.wire = append(d.wire, inflight{at: at, pkt: pkt, meta: m, flow: f})
+}
+
+// jitterLocked is the extra delay of a packet that leaves the bottleneck at
+// t: drawn from an exponential distribution with a mean of Jitter, and kept
+// for jitterStretch.
+func (d *direction) jitterLocked(t time.Time) time.Duration {
+	if !t.Before(d.jitterEnd) {
+		x := min(d.jitterRNG.ExpFloat64(), jitterMost)
+		d.jitter = time.Duration(x * float64(d.l.cfg.Jitter))
+		d.jitterEnd = t.Add(jitterStretch)
+	}
+	return d.jitter
 }
 
 // txTime is how long n bytes take to serialize at bw bits per second.

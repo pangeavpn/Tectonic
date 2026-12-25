@@ -276,6 +276,9 @@ func (t *Topology) Close() {
 // Configure replaces the path's impairments with cfg, which means what it
 // means to bench/link. Connections open across the change keep running.
 func (t *Topology) Configure(cfg link.Config) error {
+	if cfg.Jitter != 0 {
+		return errors.New("knet: Jitter is for the simulated link; netem's reorders packets")
+	}
 	if cfg.MTU == 0 {
 		cfg.MTU = link.DefaultMTU
 	}
