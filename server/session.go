@@ -23,6 +23,12 @@ const (
 	laneSlack       = 2
 	pendingMax      = 128
 	pendingBytesMax = 256 << 10
+	// wgReadBuffer is what a session reads WireGuard's datagrams into. Any
+	// WireGuard packet at a 9000-byte MTU fits, six times what nodes are
+	// set up with, and one that does not makes the session read into more
+	// (see readWireGuard). Every session keeps this for as long as it
+	// lives, so it is not simply the largest datagram there can be.
+	wgReadBuffer = 10 << 10
 )
 
 // session belongs to a device, not to a connection: lanes join and leave,
@@ -377,9 +383,15 @@ func (ss *session) refresh() {
 // readWireGuard forwards WireGuard's datagrams to the client across the
 // session's lanes, holding a few while no lane is up.
 func (ss *session) readWireGuard() {
-	buf := make([]byte, 65535)
+	buf := make([]byte, wgReadBuffer)
 	for {
 		n, err := ss.udp.Read(buf)
+		if n == len(buf) && n < wire.MaxBodyLen {
+			// Cut short, most likely, which Windows calls an error. It is
+			// lost, but the next one that large is not.
+			buf = make([]byte, wire.MaxBodyLen)
+			continue
+		}
 		if err != nil {
 			if ss.alive() {
 				// A refused datagram (WireGuard restarting) is not fatal.

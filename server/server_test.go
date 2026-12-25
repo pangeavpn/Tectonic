@@ -473,6 +473,37 @@ func TestDownlinkWaitsForARejoin(t *testing.T) {
 	}
 }
 
+func TestDownlinkTakesDatagramsOfAnySize(t *testing.T) {
+	ts := newTestServer(t, nil)
+	c := dial(t, ts.dialCfg(t))
+	c.welcome(t)
+	c.l.Send([]byte("ping"))
+	c.recv(t)
+	ts.wg.mu.Lock()
+	src := ts.wg.srcs[0]
+	ts.wg.mu.Unlock()
+	addr, _ := net.ResolveUDPAddr("udp", src)
+	send := func(n int) []byte {
+		p := make([]byte, n)
+		rand.Read(p)
+		ts.wg.conn.WriteToUDP(p, addr)
+		return p
+	}
+	// A WireGuard packet at a 9000-byte MTU gets through as it is.
+	if p := send(9048); !bytes.Equal(c.recv(t), p) {
+		t.Fatal("a 9048-byte datagram arrived changed")
+	}
+	// One larger than that is lost, not passed on in part, and those that
+	// follow it get through.
+	send(20000)
+	if p := send(20000); !bytes.Equal(c.recv(t), p) {
+		t.Fatal("a 20000-byte datagram arrived changed")
+	}
+	if p := send(100); !bytes.Equal(c.recv(t), p) {
+		t.Fatal("a 100-byte datagram arrived changed")
+	}
+}
+
 func TestCellularLaneLimit(t *testing.T) {
 	ts := newTestServer(t, nil)
 	cfg := ts.dialCfg(t)

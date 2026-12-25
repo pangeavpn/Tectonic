@@ -1279,7 +1279,9 @@ func (l *Lane) readLoop() error {
 }
 
 func (l *Lane) writeLoop() error {
-	buf := make([]byte, 0, shape.MaxRecord+wire.MaxFrameLen)
+	// A record, and the end of a packet it has no room for. This grows if a
+	// packet larger than any WireGuard is set up to send comes along.
+	buf := make([]byte, 0, shape.MaxRecord+wire.HeaderLen+packetSize)
 	// carry is the rest of a DATA frame that the last record began and
 	// had no room to finish. It opens the next record, ahead of everything
 	// else, and waits for nothing that would not have held the whole

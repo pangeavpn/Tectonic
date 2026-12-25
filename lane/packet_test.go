@@ -95,3 +95,25 @@ func TestCopyPacket(t *testing.T) {
 	freePacket(make([]byte, packetSize-1))
 	freePacket(nil)
 }
+
+func TestIdleLaneHoldsLittleMemory(t *testing.T) {
+	// A node keeps the buffers of every lane of every session for as long
+	// as the lane lives, and most lanes are idle. A lane reads into 128 KB;
+	// what it writes from is a record and a packet, not a record and the
+	// largest frame there can be, which is four times as much.
+	heap := func() uint64 {
+		var m runtime.MemStats
+		runtime.GC()
+		runtime.GC() // the pools give up what they hold in two
+		runtime.ReadMemStats(&m)
+		return m.HeapAlloc
+	}
+	const n = 32
+	before := heap()
+	for range n {
+		laneWithSock(t, fastSock())
+	}
+	if per := int(heap()-before) / n; per > 180<<10 {
+		t.Fatalf("an idle lane holds %d KB", per>>10)
+	}
+}
