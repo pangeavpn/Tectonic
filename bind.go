@@ -42,31 +42,24 @@ func (b *Bind) Open(uint16) ([]conn.ReceiveFunc, uint16, error) {
 
 // receive waits for one datagram from the node and takes as many more as are already waiting.
 func (b *Bind) receive(stop chan struct{}, bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
-	var pkt []byte
-	select {
-	case pkt = <-b.c.recv:
-	case <-stop:
-		return 0, net.ErrClosed
-	case <-b.c.closed:
-		return 0, net.ErrClosed
-	case <-b.c.pool.Done():
-		if err := b.c.pool.Err(); err != nil {
-			return 0, err
-		}
-		return 0, net.ErrClosed
-	}
-	n := 0
 	for {
-		sizes[n] = copy(bufs[n], pkt)
-		eps[n] = nodeEndpoint{}
-		b.c.bufs.Put(pkt[:0])
-		if n++; n == len(bufs) {
-			return n, nil
-		}
 		select {
-		case pkt = <-b.c.recv:
-		default:
-			return n, nil
+		case <-b.c.recv.ready:
+			if n := b.c.recv.take(bufs, sizes); n > 0 {
+				for i := range n {
+					eps[i] = nodeEndpoint{}
+				}
+				return n, nil
+			}
+		case <-stop:
+			return 0, net.ErrClosed
+		case <-b.c.closed:
+			return 0, net.ErrClosed
+		case <-b.c.pool.Done():
+			if err := b.c.pool.Err(); err != nil {
+				return 0, err
+			}
+			return 0, net.ErrClosed
 		}
 	}
 }

@@ -264,8 +264,7 @@ type Conn struct {
 	local  net.Addr
 	remote net.Addr
 
-	recv      chan []byte
-	bufs      sync.Pool
+	recv      *recvQueue
 	closed    chan struct{}
 	closeOnce sync.Once
 
@@ -296,14 +295,13 @@ func Dial(ctx context.Context, cfg Config) (*Conn, error) {
 		log:    log,
 		local:  addr("tectonic"),
 		remote: addr(d.node),
-		recv:   make(chan []byte, recvBuffer),
+		recv:   newRecvQueue(),
 		closed: make(chan struct{}),
 		rdWake: make(chan struct{}),
-		bufs:   sync.Pool{New: func() any { return make([]byte, 0, 2048) }},
 	}
 	c.pool = sched.NewPool(sched.PoolConfig{
 		Dial:      d.dial,
-		Receive:   c.receive,
+		Receive:   c.recv.put,
 		Profiles:  d.profiles,
 		Churn:     cfg.Churn,
 		BaseLanes: cfg.Lanes,
@@ -312,15 +310,6 @@ func Dial(ctx context.Context, cfg Config) (*Conn, error) {
 		Logger:    log,
 	})
 	return c, nil
-}
-
-func (c *Conn) receive(pkt []byte) {
-	b := append(c.bufs.Get().([]byte)[:0], pkt...)
-	select {
-	case c.recv <- b:
-	default:
-		c.bufs.Put(b[:0]) // the reader has fallen behind: drop, as UDP would
-	}
 }
 
 // ReadFrom reads one datagram from the node's WireGuard.
@@ -345,11 +334,11 @@ func (c *Conn) ReadFrom(p []byte) (int, net.Addr, error) {
 			}
 		}
 		select {
-		case b := <-c.recv:
+		case <-c.recv.ready:
 			stop()
-			n := copy(p, b)
-			c.bufs.Put(b[:0])
-			return n, c.remote, nil
+			if n, ok := c.recv.takeOne(p); ok {
+				return n, c.remote, nil
+			}
 		case <-c.closed:
 			stop()
 			return 0, nil, ErrClosed
