@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -156,6 +157,9 @@ func (d *fakeDialer) dial(ctx context.Context, req DialRequest) (PoolLane, error
 	if d.hang > 0 {
 		d.hang--
 		d.mu.Unlock()
+		if req.TakeFirstPacket != nil {
+			req.TakeFirstPacket() // it went out in a login nobody answers
+		}
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
@@ -764,6 +768,85 @@ func TestPoolDialsAtOnceOnANewNetworkWhileBackingOff(t *testing.T) {
 	d.next(t)
 	if took := time.Since(start); took > time.Second {
 		t.Fatalf("the first lane on the new network waited %v for a backoff the old one earned", took)
+	}
+}
+
+// Two dials whose SYNs went out on the old network hang for their whole timeout. They are given up
+// and stop counting, so a lane opens on the new network at once, with the packet they were to carry.
+func TestPoolDialsAtOnceOnANewNetworkBesideDialsThatHang(t *testing.T) {
+	old := dialStallMin
+	dialStallMin = 50 * time.Millisecond
+	t.Cleanup(func() { dialStallMin = old })
+	d := newFakeDialer()
+	d.welcome = 9
+	p := newTestPool(t, d, PoolConfig{})
+	l1, l2 := d.next(t), d.next(t)
+	d.mu.Lock()
+	d.hang = maxDialing
+	d.mu.Unlock()
+	wait := func(what string, ok func(PoolStats) bool) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); !ok(p.Stats()); time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("the pool never had %s", what)
+			}
+		}
+	}
+	l1.end(errors.New("reset"))
+	l2.end(errors.New("reset"))
+	wait("no lane left", func(s PoolStats) bool { return s.Lanes == 0 })
+	p.post(func() { p.backoff, p.nextDial = 0, time.Time{} })
+	p.Send(wgInit())
+	wait("two dials hanging", func(s PoolStats) bool { return s.Dialing == maxDialing })
+	start := time.Now()
+	p.NetworkChanged()
+	l := d.next(t)
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("the first lane on the new network waited %v for dials begun on the old one", took)
+	}
+	lanes := []*fakeLane{l}
+	carried := func() bool {
+		return slices.ContainsFunc(lanes, func(l *fakeLane) bool { return len(l.first) > 0 || l.sentCount() > 0 })
+	}
+	for deadline := time.Now().Add(2 * time.Second); !carried(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the packet a hung dial had taken was lost")
+		}
+		select {
+		case l := <-d.lanes:
+			lanes = append(lanes, l)
+		default:
+		}
+	}
+	if n := p.Stats().Dialing; n < 0 || n > 1 {
+		t.Fatalf("%d dials counted under way once the given-up ones had returned", n)
+	}
+}
+
+// A dial given up at a network change earns no backoff, and nor does a lane from before it that then
+// fails to log in: neither says anything about the network the device is on now.
+func TestPoolKeepsNoBackoffFromDialsOfTheLastNetwork(t *testing.T) {
+	d := newFakeDialer() // lanes are not welcomed, so the session's first is still logging in
+	p := newTestPool(t, d, PoolConfig{})
+	l1 := d.next(t)
+	d.mu.Lock()
+	d.hang = 1
+	d.mu.Unlock()
+	p.NetworkChanged() // l1 is left behind, and the dial in its place hangs
+	for deadline := time.Now().Add(5 * time.Second); p.Stats().Dialing == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("no dial in place of the lane left behind")
+		}
+	}
+	p.NetworkChanged()
+	d.next(t)
+	l1.end(errors.New("reset"))
+	backoff := make(chan time.Duration, 1)
+	for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		p.post(func() { backoff <- p.backoff })
+		if b := <-backoff; b != 0 {
+			t.Fatalf("the last network's failures earned a backoff of %v", b)
+		}
 	}
 }
 

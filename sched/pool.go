@@ -188,6 +188,7 @@ type Pool struct {
 	lanes       map[*laneState]struct{}
 	dialing     int
 	dialAt      time.Time // when the newest dial under way began
+	dialNet     *dialNet  // the network dials begin on, replaced when the device leaves it
 	haveSession bool
 	session     wire.SessionID
 	ended       wire.SessionID // the last session the node closed
@@ -236,6 +237,17 @@ type laneState struct {
 	lastDown    uint64
 }
 
+// dialNet is one network the device has been on, as the dials begun there see it.
+type dialNet struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func (p *Pool) newDialNet() *dialNet {
+	ctx, cancel := context.WithCancel(p.ctx)
+	return &dialNet{ctx: ctx, cancel: cancel}
+}
+
 // laneRef routes a lane's handler callbacks to its state, which only exists
 // once the dial returns.
 type laneRef struct {
@@ -281,6 +293,7 @@ func NewPool(cfg PoolConfig) *Pool {
 		thr:        newThrottle(),
 		rng:        rand.New(rand.NewChaCha8(seed)),
 	}
+	p.dialNet = p.newDialNet()
 	p.limit.Log = log.Debug
 	p.limit.Latency = cfg.Redundant
 	p.sched.Redundant = cfg.Redundant
@@ -336,10 +349,14 @@ func (p *Pool) Send(pkt []byte) {
 }
 
 // NetworkChanged tells the pool the device has moved to another network, as a browser is told when
-// its address changes: it opens lanes there at once, and the lanes it has go once those are up.
+// its address changes: it opens lanes there at once, and the lanes it has go once those are up. It
+// gives up the dials under way, as a browser does: one whose SYN went out on the old network can hang
+// for its whole timeout, and two of those would hold up every dial on the new one.
 func (p *Pool) NetworkChanged() {
 	p.post(func() {
 		p.backoff, p.nextDial = 0, time.Time{}
+		p.dialNet.cancel()
+		p.dialNet, p.dialing = p.newDialNet(), 0
 		for st := range p.lanes {
 			st.moved = true
 		}
@@ -826,7 +843,7 @@ func (p *Pool) dial(now time.Time, reason string, replaces *laneState) {
 		}
 	}
 	req.InitialRTT = rtt
-	var taken []byte // read by dialed/dialFailed only after the dial returns
+	var taken []byte // read by dialed only after the dial returns
 	if p.liveCount() == 0 {
 		req.TakeFirstPacket = func() []byte {
 			p.mu.Lock()
@@ -882,12 +899,13 @@ func (p *Pool) dial(now time.Time, reason string, replaces *laneState) {
 	}
 	p.dialing++
 	p.dialAt = now
+	on := p.dialNet
 	p.log.Debug("dialing lane", "reason", reason, "join", req.Join)
 	go func() {
-		ctx, cancel := context.WithTimeout(p.ctx, p.cfg.DialTimeout)
+		ctx, cancel := context.WithTimeout(on.ctx, p.cfg.DialTimeout)
 		l, err := p.cfg.Dial(ctx, req)
 		cancel()
-		if !p.post(func() { p.dialed(ref, req, replaces, l, err, taken) }) {
+		if !p.post(func() { p.dialed(on, ref, req, replaces, l, err, taken) }) {
 			p.source(ref).Close()
 			if l != nil {
 				l.Close()
@@ -913,9 +931,12 @@ func (p *Pool) liveCount() int {
 	return n
 }
 
-// dialed registers a lane whose dial has returned.
-func (p *Pool) dialed(ref *laneRef, req DialRequest, replaces *laneState, l PoolLane, err error, taken []byte) {
-	p.dialing--
+// dialed registers a lane whose dial, begun on the network on, has returned.
+func (p *Pool) dialed(on *dialNet, ref *laneRef, req DialRequest, replaces *laneState, l PoolLane, err error, taken []byte) {
+	moved := on != p.dialNet // NetworkChanged has given the dial up, and stopped counting it
+	if !moved {
+		p.dialing--
+	}
 	now := time.Now()
 	if errors.Is(err, ErrCredentialRejected) {
 		// The dialer knows the credential is no good (it expired); no
@@ -925,7 +946,10 @@ func (p *Pool) dialed(ref *laneRef, req DialRequest, replaces *laneState, l Pool
 	}
 	if err != nil {
 		p.source(ref).Close()
-		p.dialFailed(now, err, req.Reason, taken)
+		p.requeue(taken)
+		if !moved {
+			p.dialFailed(now, err, req.Reason)
+		}
 		if replaces != nil {
 			replaces.replacement = false
 		}
@@ -945,10 +969,11 @@ func (p *Pool) dialed(ref *laneRef, req DialRequest, replaces *laneState, l Pool
 		seq: p.laneSeq,
 		// The server may send on the lane from the moment it reads HELLO,
 		// so from here on packets from other lanes wait for this one.
-		src:  p.source(ref),
-		life: p.churn.draw(p.rng),
-		upAt: now,
-		idle: req.Reason == "idle",
+		src:   p.source(ref),
+		life:  p.churn.draw(p.rng),
+		upAt:  now,
+		moved: moved,
+		idle:  req.Reason == "idle",
 		replacing: func() *laneState {
 			if replaces != nil {
 				if _, ok := p.lanes[replaces]; ok {
@@ -985,20 +1010,28 @@ func (p *Pool) dialed(ref *laneRef, req DialRequest, replaces *laneState, l Pool
 	}()
 }
 
-func (p *Pool) dialFailed(now time.Time, err error, reason string, taken []byte) {
+// requeue puts back the packet a failed dial took, so the next lane carries it, or the one that has
+// come up beside the dial.
+func (p *Pool) requeue(taken []byte) {
+	if p.ctx.Err() != nil || len(taken) == 0 {
+		return
+	}
+	p.mu.Lock()
+	p.pending = append([][]byte{taken}, p.pending...)
+	p.pendingSz += len(taken)
+	p.mu.Unlock()
+	if p.liveCount() > 0 {
+		p.flushPending(false)
+	}
+}
+
+func (p *Pool) dialFailed(now time.Time, err error, reason string) {
 	if p.ctx.Err() != nil {
 		return
 	}
 	delay := p.redialDelay(now)
 	p.nextDial = now.Add(delay)
 	p.log.Debug("lane dial failed", "reason", reason, "err", err, "retry_in", delay)
-	if len(taken) > 0 {
-		// Put the packet back so the next lane carries it.
-		p.mu.Lock()
-		p.pending = append([][]byte{taken}, p.pending...)
-		p.pendingSz += len(taken)
-		p.mu.Unlock()
-	}
 }
 
 func (p *Pool) redialDelay(now time.Time) time.Duration {
@@ -1108,8 +1141,8 @@ func (p *Pool) laneDone(st *laneState) {
 	p.recsGone += st.l.Stats().RecordsSent
 	st.src.Close()
 	err := st.l.Err()
-	if !st.welcomed {
-		p.dialFailed(time.Now(), err, "login", nil)
+	if !st.welcomed && !st.moved { // one left on the last network says nothing about this one
+		p.dialFailed(time.Now(), err, "login")
 	}
 	if st.replacing != nil {
 		st.replacing.replacement = false // it still wants one

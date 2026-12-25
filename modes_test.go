@@ -1109,6 +1109,37 @@ func TestModeDialsGivenUpOnKeepTheMode(t *testing.T) {
 	r.wantRemembered(SNIBorrowed)
 }
 
+// Nor is the node's address left alone for one, settled or searching: the pool gives up its dials
+// whenever the device changes network, and the address is the one the next dial wants.
+func TestModeDialsGivenUpOnKeepTheAddress(t *testing.T) {
+	for _, settled := range []bool{true, false} {
+		r := newModeRig(t, nil)
+		r.cfg.Profile.Nodes = []string{"alias." + r.node.addr}
+		d, err := newDialer(r.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.d = d
+		if settled {
+			r.modes.SetMode(modeNetwork, Choice{Mode: SNIOwn, Name: modeCover, Cover: modeCover, At: time.Now()})
+		}
+		r.net.rules[modeCover] = sniDrop
+		ctx, cancel := context.WithCancel(context.Background())
+		stop := time.AfterFunc(200*time.Millisecond, cancel)
+		_, err = r.dialWith(ctx)
+		stop.Stop()
+		cancel()
+		if err == nil {
+			t.Fatal("logged in through a name that is dropped")
+		}
+		d.mu.Lock()
+		if len(d.addrBad) > 0 || len(d.addrFails) > 0 || len(d.laneAddrs) > 0 {
+			t.Errorf("settled %v: a dial given up on left addresses alone %v, with lanes counted on %v", settled, d.addrBad, d.laneAddrs)
+		}
+		d.mu.Unlock()
+	}
+}
+
 // A network that is simply down blocks nothing: Own stays on the list.
 func TestModeDownNetworkBlocksNothing(t *testing.T) {
 	r := newModeRig(t, nil)

@@ -537,16 +537,19 @@ func (d *dialer) dial(ctx context.Context, req sched.DialRequest) (sched.PoolLan
 	addr, release := d.takeAddr()
 	cfg.Addr = addr
 	l, err := lane.Dial(ctx, cfg)
-	d.release(l, err, release)
-	if err == nil || !abandoned(ctx) {
-		d.watch(l, err, lane.Direct, c, network)
+	if err != nil && abandoned(ctx) {
+		d.giveBack(addr)
+		return nil, err
 	}
+	d.release(l, err, release)
+	d.watch(l, err, lane.Direct, c, network)
 	return poolLane(l, err)
 }
 
 // abandoned reports whether a dial's caller gave up on it: the pool
-// closed and cancelled the dial, as it does when the session ends or the
-// daemon stops waiting for it, rather than the dial running out of time.
+// closed and cancelled the dial, as it does when the session ends, the
+// device leaves the network or the daemon stops waiting for it, rather
+// than the dial running out of time.
 // A dial cut short so says nothing about the network. Nothing is learned
 // from one: the verdicts and the remembered mode outlive the dialer in the
 // store the process shares, so one cancelled search would otherwise keep
@@ -569,6 +572,20 @@ func (d *dialer) release(l *lane.Lane, err error, done func(ok bool)) {
 		_, ok := l.Welcome()
 		done(ok)
 	}()
+}
+
+// giveBack gives an address back without judging it, for a dial that was
+// abandoned. It takes the place of the function takeAddr returned.
+func (d *dialer) giveBack(addr string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.giveBackLocked(addr)
+}
+
+func (d *dialer) giveBackLocked(addr string) {
+	if d.laneAddrs[addr]--; d.laneAddrs[addr] <= 0 {
+		delete(d.laneAddrs, addr)
+	}
 }
 
 // poolLane converts without wrapping a nil *lane.Lane in a non-nil
@@ -630,9 +647,7 @@ func (d *dialer) takeThisAddr(want string) (string, func(ok bool)) {
 			return
 		}
 		spent = true
-		if d.laneAddrs[best]--; d.laneAddrs[best] <= 0 {
-			delete(d.laneAddrs, best)
-		}
+		d.giveBackLocked(best)
 		if len(d.nodes) == 1 {
 			return // nowhere else to go; blocked() handles the address
 		}
@@ -1082,14 +1097,14 @@ func (d *dialer) tryModes(ctx context.Context, req sched.DialRequest, network st
 		if learn {
 			d.blocked(network, attempts, won, hello, cut)
 		}
-		release := s.taken()
-		if release != nil {
+		switch addr, release := s.taken(); {
+		case release == nil:
+		case !learn:
+			d.giveBack(addr)
+		default:
 			d.release(l, nil, release)
 		}
 		if won == nil {
-			if release != nil {
-				release(false) // nothing opened; release is spent once
-			}
 			if learn {
 				d.outcome(false, lane.Direct, Choice{}, network)
 			}
@@ -1285,11 +1300,11 @@ func (s *modeSearch) connect() (net.Conn, string, time.Duration, error) {
 	return c, addr, took, nil
 }
 
-// taken gives back the search's address, or is nil if no attempt connected.
-func (s *modeSearch) taken() func(bool) {
+// taken is the search's address and what gives it back, or nil if no attempt connected.
+func (s *modeSearch) taken() (string, func(bool)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.release
+	return s.addr, s.release
 }
 
 // begin counts a in as the newest attempt. It refuses if an attempt has
