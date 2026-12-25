@@ -1364,6 +1364,11 @@ func (s *modeSearch) handler(a *attempt) lane.Handler {
 				h.Lost(l, lost)
 			}
 		},
+		Idle: func(l *lane.Lane) {
+			if chosen() && h.Idle != nil {
+				h.Idle(l)
+			}
+		},
 		Retire: func(l *lane.Lane) {
 			if chosen() && h.Retire != nil {
 				h.Retire(l)

@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"reflect"
 	"slices"
 	"sync"
 	"syscall"
@@ -925,15 +926,22 @@ func TestModeOnlyTheChosenLaneReachesThePool(t *testing.T) {
 	s := &modeSearch{req: sched.DialRequest{Handler: lane.Handler{
 		Data:   func(*lane.Lane, []byte) { note("data") },
 		Lost:   func(*lane.Lane, wire.Lost) { note("lost") },
+		Idle:   func(*lane.Lane) { note("idle") },
 		Retire: func(*lane.Lane) { note("retire") },
 		Close:  func(*lane.Lane, wire.CloseReason) { note("close") },
 		End:    func(*lane.Lane) { note("end") },
 	}}}
 	chosen, other := &attempt{}, &attempt{}
+	for v, i := reflect.ValueOf(s.handler(chosen)), 0; i < v.NumField(); i++ {
+		if v.Field(i).IsNil() {
+			t.Fatalf("the pool never hears of %s", v.Type().Field(i).Name)
+		}
+	}
 	all := func(a *attempt) {
 		h := s.handler(a)
 		h.Data(nil, []byte{1})
 		h.Lost(nil, wire.Lost{})
+		h.Idle(nil)
 		h.Retire(nil)
 		h.Close(nil, wire.CloseNormal)
 		h.End(nil)
@@ -949,7 +957,7 @@ func TestModeOnlyTheChosenLaneReachesThePool(t *testing.T) {
 		t.Fatalf("the pool got %v from an attempt that wasn't chosen", got)
 	}
 	all(chosen)
-	if want := []string{"data", "lost", "retire", "close", "end"}; !slices.Equal(got, want) {
+	if want := []string{"data", "lost", "idle", "retire", "close", "end"}; !slices.Equal(got, want) {
 		t.Fatalf("the pool got %v from the chosen lane, want %v", got, want)
 	}
 }

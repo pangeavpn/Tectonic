@@ -250,6 +250,11 @@ type Handler struct {
 	// Lost is called when the peer says it dropped WireGuard datagrams
 	// and will never send them.
 	Lost func(l *Lane, lost wire.Lost)
+	// Idle is called once the frames that have arrived are handled, if Data
+	// or Lost was called for any of them, and before the lane waits for
+	// more: what Data was given since the last call can go on together. It
+	// is not called for what comes just before End.
+	Idle func(l *Lane)
 	// Retire is called when the peer sends RETIRE.
 	Retire func(l *Lane)
 	// Close is called when the peer sends CLOSE, which ends the session.
@@ -1262,7 +1267,14 @@ func (l *Lane) readLoop() error {
 		l.ackDue.Store(true)
 		l.signal(l.wake)
 	}
+	burst := false // Data or Lost has been called since Idle was
 	for {
+		if burst && !l.rd.Ready() {
+			burst = false
+			if l.h.Idle != nil {
+				l.h.Idle(l)
+			}
+		}
 		typ, body, err := l.rd.Next()
 		if err != nil {
 			if first {
@@ -1305,6 +1317,7 @@ func (l *Lane) readLoop() error {
 			}
 			if l.h.Data != nil {
 				l.h.Data(l, body)
+				burst = true
 			}
 		case wire.TypePing:
 			tok, pong, err := wire.ParsePing(body)
@@ -1330,6 +1343,7 @@ func (l *Lane) readLoop() error {
 		case wire.TypeLost:
 			if lost, err := wire.ParseLost(body); err == nil && l.h.Lost != nil {
 				l.h.Lost(l, lost)
+				burst = true
 			}
 		case wire.TypeRetire:
 			l.mu.Lock()

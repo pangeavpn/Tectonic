@@ -291,6 +291,62 @@ func TestCDNCarrier(t *testing.T) {
 	}
 }
 
+// Idle comes once for each burst of DATA, after the last frame that is there
+// whole, whatever else shares the burst; frames that carry no DATA don't
+// call for it.
+func TestIdleFollowsEachBurst(t *testing.T) {
+	a, b := tcpPair(t)
+	events := make(chan string, 64)
+	la := New(a, nil, Options{Role: Server, Handler: Handler{
+		Data: func(_ *Lane, pkt []byte) { events <- string(pkt) },
+		Lost: func(*Lane, wire.Lost) { events <- "lost" },
+		Idle: func(*Lane) { events <- "idle" },
+	}})
+	defer la.Close()
+	if err := la.Start(nil); err != nil {
+		t.Fatal(err)
+	}
+	expect := func(want ...string) {
+		t.Helper()
+		for _, w := range want {
+			select {
+			case got := <-events:
+				if got != w {
+					t.Fatalf("got %q, want %q of %q", got, w, want)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("no %q of %q", w, want)
+			}
+		}
+	}
+	write := func(p []byte) {
+		t.Helper()
+		if _, err := b.Write(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data := func(dst []byte, s string) []byte { return wire.AppendFrame(dst, wire.TypeData, []byte(s)) }
+
+	// Nothing but padding: no Idle, as the next event shows.
+	write(wire.AppendPadding(nil, 100))
+	time.Sleep(50 * time.Millisecond)
+	// Two packets, padding, and the start of a third packet.
+	third := data(nil, "three")
+	burst := wire.AppendPadding(data(data(nil, "one"), "two"), 200)
+	write(append(burst, third[:5]...))
+	expect("one", "two", "idle")
+	write(third[5:])
+	expect("three", "idle")
+	write(wire.AppendLost(nil, wire.Lost{Count: 1}))
+	expect("lost", "idle")
+	// Once is enough.
+	select {
+	case got := <-events:
+		t.Fatalf("got %q with nothing sent", got)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
 func TestEndIsCalledWhenTheReaderStops(t *testing.T) {
 	a, b := tcpPair(t)
 	var mu sync.Mutex

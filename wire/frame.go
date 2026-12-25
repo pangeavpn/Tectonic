@@ -136,3 +136,14 @@ func (r *Reader) Next() (typ byte, body []byte, err error) {
 	}
 	return 0, nil, err
 }
+
+// Ready reports whether the next frame is buffered whole, so that Next would
+// return it without reading.
+func (r *Reader) Ready() bool {
+	k := r.r.Buffered()
+	if k < HeaderLen {
+		return false
+	}
+	hdr, _ := r.r.Peek(HeaderLen)
+	return k >= HeaderLen+int(binary.BigEndian.Uint16(hdr[1:]))
+}

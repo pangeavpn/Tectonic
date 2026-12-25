@@ -312,6 +312,40 @@ func TestReaderNeedsNoBufferOfItsOwn(t *testing.T) {
 	}
 }
 
+// chunks returns one of its slices from each Read, as a TLS connection
+// returns the rest of one record.
+type chunks [][]byte
+
+func (c *chunks) Read(p []byte) (int, error) {
+	if len(*c) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, (*c)[0])
+	*c = (*c)[1:]
+	return n, nil
+}
+
+func TestReadyKnowsWhereABurstEnds(t *testing.T) {
+	a := AppendFrame(nil, TypeData, make([]byte, 100))
+	stream := bytes.Repeat(a, 4)
+	at := func(n int) int { return n * len(a) }
+	// Two frames and part of a third's body, all but one byte of the header
+	// that follows it, and the rest.
+	c := chunks{stream[:at(2)+50], stream[at(2)+50 : at(3)+2], stream[at(3)+2:]}
+	r := NewReader(bufio.NewReaderSize(&c, 4096))
+	if r.Ready() {
+		t.Fatal("ready before anything was read")
+	}
+	for i, more := range []bool{true, false, false, false} {
+		if _, _, err := r.Next(); err != nil {
+			t.Fatal(err)
+		}
+		if left := len(c); r.Ready() != more {
+			t.Fatalf("after frame %d: Ready() = %v with %d reads to come", i, !more, left)
+		}
+	}
+}
+
 func TestPadding(t *testing.T) {
 	for _, n := range []int{0, 3, 4, 100, MaxFrameLen, MaxFrameLen + 1, MaxFrameLen + 2, MaxFrameLen + 3, 3 * MaxFrameLen, 200000} {
 		buf := AppendPadding(nil, n)
