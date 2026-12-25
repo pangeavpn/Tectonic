@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"math"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -1071,7 +1072,29 @@ func (l *Lane) holdFor(now time.Time, busy, barred bool) time.Duration {
 	if l.lone >= loneAfter && !busy && !acks && len(l.small)+len(l.data) == 1 {
 		return 0
 	}
-	return recordHold(l.RTT(), busy, small, acks)
+	hold := recordHold(l.RTT(), busy, small, acks)
+	if !acks && (small || !busy) {
+		hold = punctual(hold, timersLate)
+	}
+	return hold
+}
+
+// timersLate is how much longer than asked a short timer takes. On Windows a
+// millisecond's took 1.5 ms and a quarter of one 0.8.
+var timersLate = func() time.Duration {
+	if runtime.GOOS == "windows" {
+		return 500 * time.Microsecond
+	}
+	return 0
+}()
+
+// punctual is what to ask of a timer that is late by that much for it to
+// fire after d, or 0 if the lateness would be most of the wait.
+func punctual(d, late time.Duration) time.Duration {
+	if d -= late; d < late {
+		return 0
+	}
+	return d
 }
 
 // mayFill reports whether the record being built has room worth waiting to

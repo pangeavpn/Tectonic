@@ -316,3 +316,38 @@ func TestLonePacketsAreNotHeldForATrain(t *testing.T) {
 		t.Error("a packet does not wait for more straight after a train")
 	}
 }
+
+func TestHoldsAllowForLateTimers(t *testing.T) {
+	const us = time.Microsecond
+	for _, tc := range []struct{ hold, late, want time.Duration }{
+		{flushDelay, 0, flushDelay},
+		{100 * us, 0, 100 * us},
+		{0, 0, 0},
+		{flushDelay, 500 * us, 500 * us},
+		{900 * us, 500 * us, 0}, // the timer would be later than the wait is long
+		{300 * us, 500 * us, 0},
+	} {
+		if got := punctual(tc.hold, tc.late); got != tc.want {
+			t.Errorf("punctual(%v, %v) = %v, want %v", tc.hold, tc.late, got, tc.want)
+		}
+	}
+	// Only the wait of interactive traffic is short enough for it to matter.
+	defer func(d time.Duration) { timersLate = d }(timersLate)
+	timersLate = 500 * us
+	l, _ := pipeLane(t, testProfile())
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	l.data = [][]byte{make([]byte, 1400)}
+	if got := l.holdFor(now, false, false); got != 500*us {
+		t.Errorf("an interactive record asks for %v, want 500µs", got)
+	}
+	if got := l.holdFor(now, true, false); got != coalesceDelay {
+		t.Errorf("a bulk record asks for %v, want %v", got, coalesceDelay)
+	}
+	l.data, l.small = nil, [][]byte{make([]byte, 96)}
+	receive(l)
+	if got := l.holdFor(now, false, false); got != ackHold {
+		t.Errorf("an acknowledgement asks for %v, want %v", got, ackHold)
+	}
+}
