@@ -195,6 +195,13 @@ const (
 	// with them, two TCP headers. A millisecond turns a train into one
 	// record.
 	flushDelay = time.Millisecond
+	// Unless there is no train: after loneAfter records in a row that held
+	// one packet, with nothing within trainGap of them, a packet on its own
+	// goes at once. A call or a game sends one every ten milliseconds or
+	// so, and each would wait for nothing. Two packets together, or one
+	// close behind the last record, and records wait again.
+	loneAfter = 4
+	trainGap  = 2 * flushDelay
 	// ackHold is how long a record holds small packets alone while the lane
 	// is receiving a transfer. Those packets are the acknowledgements of
 	// the TCP inside the tunnel, and one or two to a record is what makes a
@@ -327,6 +334,7 @@ type Lane struct {
 	retiring   bool      // no new DATA; drain, then close_notify
 	closing    bool      // a CLOSE is queued; stop after sending it
 	started    bool
+	lone       int  // records in a row that held one packet with none near it (see loneAfter)
 	napping    bool // the writer is waiting for something that more DATA does not change
 
 	wake        chan struct{}
@@ -1035,7 +1043,8 @@ func (l *Lane) Stats() Stats {
 //     share of the round trip, since that TCP is clocked by them.
 //   - Anything else, interactive traffic included: flushDelay at most, and
 //     no more than a sixteenth of the round trip, so a reply never waits on
-//     the next one.
+//     the next one. A packet that has been coming on its own does not wait
+//     at all (see loneAfter).
 func recordHold(rtt time.Duration, busy, small, receiving bool) time.Duration {
 	switch {
 	case busy && !small:
@@ -1058,6 +1067,9 @@ func (l *Lane) holdFor(now time.Time, busy, barred bool) time.Duration {
 	acks := small && (barred || len(l.data) == 0) && l.receiving(now)
 	if barred && !acks {
 		return 0 // nor does anything else that goes past waiting DATA
+	}
+	if l.lone >= loneAfter && !busy && !acks && len(l.small)+len(l.data) == 1 {
+		return 0
 	}
 	return recordHold(l.RTT(), busy, small, acks)
 }
@@ -1427,6 +1439,9 @@ func (l *Lane) writeLoop() error {
 		}
 		// Give a record a moment to fill.
 		if !more && !idle && !cover && !l.retiring && !l.closing && l.mayFill(barred) {
+			if coalesceUntil.IsZero() && now.Sub(time.Unix(0, l.lastData.Load())) < trainGap {
+				l.lone = 0
+			}
 			// What joins the record may be in more of a hurry than what it
 			// was waiting for, so its wait can become shorter, never longer.
 			if until := now.Add(l.holdFor(now, busy, barred)); coalesceUntil.IsZero() || until.Before(coalesceUntil) {
@@ -1602,6 +1617,12 @@ func (l *Lane) writeLoop() error {
 			// in the next, without waiting for it to fill.
 			left := len(l.small) > 0 || dataOK && len(l.data) > 0
 			more = split || left && limit < shape.MaxRecord
+			switch {
+			case pkts == 1 && !split && !busy:
+				l.lone++
+			case pkts > 0:
+				l.lone = 0
+			}
 		}
 		more = more || cut
 		backlogged := len(carry) > 0 || len(l.data) > 0 || len(l.small) > 0

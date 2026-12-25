@@ -251,10 +251,68 @@ func TestAcknowledgementsPastWaitingDataShareRecords(t *testing.T) {
 				}
 				time.Sleep(time.Millisecond)
 			}
-			// One record every ackHold, and one more at each end.
-			if n, want := len(rc.sizes()), int(took/ackHold)+2; uint64(n) > before.RecordsSent+1+uint64(want) {
+			// One record every ackHold, one more at each end, and perhaps
+			// one of DATA.
+			if n, want := len(rc.sizes()), int(took/ackHold)+3; uint64(n) > before.RecordsSent+1+uint64(want) {
 				t.Fatalf("%d acknowledgements over %v in %d records, want at most %d", acks, took, uint64(n)-before.RecordsSent-1, want)
 			}
 		})
+	}
+}
+
+func TestLonePacketsAreNotHeldForATrain(t *testing.T) {
+	l, rc := holdLane(t, Options{})
+	waits := func(size int) bool {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.data = append(l.data, make([]byte, size))
+		defer func() { l.data = nil }()
+		return l.holdFor(time.Now(), false, false) > 0
+	}
+	alone := func(n int) {
+		for range n {
+			n := len(rc.sizes())
+			time.Sleep(2 * trainGap)
+			l.Send(make([]byte, 300))
+			waitWrites(t, rc, n+1)
+		}
+	}
+	alone(loneAfter - 1)
+	if !waits(300) {
+		t.Fatalf("a packet does not wait for more after %d on their own", loneAfter-1)
+	}
+	alone(1)
+	if waits(300) {
+		t.Fatalf("a packet still waits for more after %d on their own", loneAfter)
+	}
+	// It is only that one packet that does not wait: a transfer and its
+	// acknowledgements do as they did.
+	l.mu.Lock()
+	l.data = append(l.data, make([]byte, 1400))
+	if got := l.holdFor(time.Now(), true, false); got != coalesceDelay {
+		t.Errorf("a bulk record waits %v, want %v", got, coalesceDelay)
+	}
+	l.data = nil
+	receive(l)
+	l.small = append(l.small, make([]byte, 96))
+	if got := l.holdFor(time.Now(), false, false); got != ackHold {
+		t.Errorf("an acknowledgement waits %v, want %v", got, ackHold)
+	}
+	l.small = nil
+	l.rxBusy.Store(false)
+	l.mu.Unlock()
+	// The first packet of a train goes by itself, and the rest wait for
+	// each other again.
+	n := drained(t, l, rc)
+	time.Sleep(2 * trainGap)
+	l.Send(make([]byte, 300))
+	waitWrites(t, rc, n+1)
+	l.Send(make([]byte, 300))
+	l.Send(make([]byte, 300))
+	if got := drained(t, l, rc); got != n+2 {
+		t.Errorf("a train of three went in %d records, want 2", got-n)
+	}
+	if !waits(300) {
+		t.Error("a packet does not wait for more straight after a train")
 	}
 }
