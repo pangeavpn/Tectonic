@@ -113,7 +113,7 @@ const (
 
 	// Without TCP_NOTSENT_LOWAT, a lane caps the bytes it has written but
 	// not yet seen confirmed by a PONG at a multiple of rate × base RTT,
-	// and at least windowMin. The multiple depends on what the PONGs show:
+	// and usually at least windowMin. The multiple depends on what the PONGs show:
 	//
 	//   - growthGain while they come back on time and the rate is still
 	//     rising. A connection in slow start doubles what it carries every
@@ -130,10 +130,25 @@ const (
 	//     dropped, which the TCP inside reads as it would a full link. A
 	//     queue on the path that overflows drops the lane's own segments,
 	//     and the lane stalls on the retransmission.
+	//   - gameGain once the lane is also at its capacity, in gaming mode,
+	//     where a shorter queue is worth a little throughput.
+	//
+	// At its capacity a slow lane goes under windowMin as well: 64 KB is
+	// 100 ms of a 5 Mbit/s uplink, all of it ahead of the next ping. It
+	// keeps what it delivers in windowTime, and a record at least. The
+	// lane's rate rather than its round trip sets that, because the base
+	// RTT is the least the path has shown: where the delay wanders, a round
+	// trip at that length does not reach across it. Nor would a windowTime
+	// much shorter than the round trips such a path really has: the lane
+	// would deliver less, take that for its rate and shrink again. Gaming
+	// mode risks some of that for the shorter queue, with gameTime.
 	growthGain     = 3.0
 	windowGain     = 2.0
 	lateGain       = 1.5
+	gameGain       = 1.25
 	windowMin      = 64 << 10
+	windowTime     = 60 * time.Millisecond
+	gameTime       = 30 * time.Millisecond
 	windowMax      = 64 << 20
 	minRateSpan    = 20 * time.Millisecond
 	baseRTTEpoch   = 10 * time.Second // the base RTT is the least seen over 10-20 s
@@ -1867,8 +1882,7 @@ func (l *Lane) ping(buf []byte, now time.Time, backlogged bool) []byte {
 }
 
 // windowOpen reports whether a lane pacing itself on PONGs may write more
-// DATA: the bytes written but not yet confirmed are under
-// windowGain × rate × min RTT + windowMin.
+// DATA: the bytes written but not yet confirmed are under windowBytes.
 func (l *Lane) windowOpen() bool {
 	return float64(l.unconfirmed()) < l.windowBytes()
 }
@@ -1881,14 +1895,21 @@ func (l *Lane) windowBytes() float64 {
 		// can deliver, offer it no more than a small first window.
 		return windowMin
 	}
-	gain := windowGain
+	gain, least := windowGain, float64(windowMin)
 	switch {
+	case l.full.Load():
+		span := windowTime
+		gain = lateGain
+		if l.urgent > smallMax {
+			gain, span = gameGain, gameTime
+		}
+		least = min(max(l.Rate()*span.Seconds(), shape.MaxRecord), windowMin)
 	case l.late.Load():
 		gain = lateGain
 	case l.growing.Load():
 		gain = growthGain
 	}
-	return min(max(gain*l.Rate()*l.base().Seconds(), windowMin), windowMax)
+	return min(max(gain*l.Rate()*l.base().Seconds(), least), windowMax)
 }
 
 // observeBase tracks the base RTT: the least PONG round trip seen in the

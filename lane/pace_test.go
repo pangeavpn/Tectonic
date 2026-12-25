@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/pangeavpn/tectonic/shape"
 )
 
 // pacedLane returns a lane that paces itself on PONGs (it has no raw socket,
@@ -159,6 +161,47 @@ func TestWindowFollowsWhatPongsShow(t *testing.T) {
 	l.rate.Store(math.Float64bits(10_000))
 	if got := l.windowBytes(); got != windowMin {
 		t.Fatalf("window = %v on a slow lane, want the minimum %v", got, windowMin)
+	}
+	// Until it is at its capacity: then the rest would only wait below it,
+	// ahead of the next ping. It keeps a record, or what it delivers in
+	// windowTime, up to the usual minimum.
+	l.full.Store(true)
+	for _, tc := range []struct{ rate, want float64 }{
+		{10e3, shape.MaxRecord},
+		{625e3, 1.5 * 625e3 * 0.05},
+		{1e6, 75e3},
+		{4e6, lateGain * bdp},
+	} {
+		l.rate.Store(math.Float64bits(tc.rate))
+		if got := l.windowBytes(); got != tc.want {
+			t.Fatalf("window = %v at a capacity of %v bytes/s, want %v", got, tc.rate, tc.want)
+		}
+	}
+	// On a short path the time decides, not the round trip. The round trips
+	// may in truth be several times the least one seen, and a window that
+	// carried less than the lane's rate over them would lower the rate, and
+	// itself with it.
+	l.baseRTT.Store(int64(10 * time.Millisecond))
+	for _, tc := range []struct{ rate, want float64 }{{1e6, 60e3}, {8e6, max(windowMin, lateGain*80e3)}} {
+		l.rate.Store(math.Float64bits(tc.rate))
+		if got := l.windowBytes(); got != tc.want {
+			t.Fatalf("window = %v at a capacity of %v bytes/s and 10 ms, want %v", got, tc.rate, tc.want)
+		}
+	}
+	l.rate.Store(math.Float64bits(1e6))
+	l.urgent = 1280
+	if got := l.windowBytes(); got != 30e3 {
+		t.Fatalf("window = %v at 1e6 bytes/s and 10 ms in gaming mode, want 30000", got)
+	}
+	// In gaming mode the lane holds less again, but only at its capacity.
+	l.baseRTT.Store(int64(50 * time.Millisecond))
+	l.rate.Store(math.Float64bits(rate))
+	if got := l.windowBytes(); got != gameGain*bdp {
+		t.Fatalf("window = %v at capacity in gaming mode, want %v", got, gameGain*bdp)
+	}
+	l.full.Store(false)
+	if got := l.windowBytes(); got != lateGain*bdp {
+		t.Fatalf("window = %v with late PONGs in gaming mode, want %v", got, lateGain*bdp)
 	}
 	// And a lane with no rate sample gets the minimum too.
 	if got := pacedLane(t, 0).windowBytes(); got != windowMin {
