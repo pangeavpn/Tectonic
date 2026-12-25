@@ -10,6 +10,7 @@
 package wire
 
 import (
+	"bufio"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -85,15 +86,19 @@ func AppendPadding(dst []byte, n int) []byte {
 
 // Reader splits a byte stream into frames.
 type Reader struct {
-	r    io.Reader
-	hdr  [HeaderLen]byte
-	body []byte
+	r    *bufio.Reader
+	body []byte // for frames too large to read in place; made when one comes
 }
 
-// NewReader returns a Reader that reads frames from r. Wrap r in a
-// bufio.Reader if it is costly to read in small pieces.
+// NewReader returns a Reader that reads frames from r. If r is a
+// bufio.Reader, frames are read in place from its buffer; otherwise the
+// Reader puts a buffer of its own in front of r.
 func NewReader(r io.Reader) *Reader {
-	return &Reader{r: r, body: make([]byte, MaxBodyLen)}
+	br, ok := r.(*bufio.Reader)
+	if !ok {
+		br = bufio.NewReader(r)
+	}
+	return &Reader{r: br}
 }
 
 // Next reads the next frame. The body aliases an internal buffer and is only
@@ -102,15 +107,32 @@ func NewReader(r io.Reader) *Reader {
 // makes it safe. A stream that ends cleanly between frames returns io.EOF; one
 // that ends inside a frame returns io.ErrUnexpectedEOF.
 func (r *Reader) Next() (typ byte, body []byte, err error) {
-	if _, err := io.ReadFull(r.r, r.hdr[:]); err != nil {
-		return 0, nil, err
-	}
-	n := int(binary.BigEndian.Uint16(r.hdr[1:]))
-	if _, err := io.ReadFull(r.r, r.body[:n]); err != nil {
-		if err == io.EOF {
+	hdr, err := r.r.Peek(HeaderLen)
+	if err != nil {
+		if err == io.EOF && len(hdr) > 0 {
 			err = io.ErrUnexpectedEOF
 		}
 		return 0, nil, err
 	}
-	return r.hdr[0], r.body[:n], nil
+	typ = hdr[0]
+	n := int(binary.BigEndian.Uint16(hdr[1:]))
+	if HeaderLen+n <= r.r.Size() {
+		var frame []byte
+		if frame, err = r.r.Peek(HeaderLen + n); err == nil {
+			r.r.Discard(len(frame)) // it is all buffered, so this moves nothing
+			return typ, frame[HeaderLen:], nil
+		}
+	} else {
+		if r.body == nil {
+			r.body = make([]byte, MaxBodyLen)
+		}
+		r.r.Discard(HeaderLen)
+		if _, err = io.ReadFull(r.r, r.body[:n]); err == nil {
+			return typ, r.body[:n], nil
+		}
+	}
+	if err == io.EOF {
+		err = io.ErrUnexpectedEOF
+	}
+	return 0, nil, err
 }

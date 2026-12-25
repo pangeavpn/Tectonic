@@ -1,11 +1,14 @@
 package wire
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/hex"
 	"errors"
 	"io"
+	"runtime"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -239,6 +242,73 @@ func TestFrames(t *testing.T) {
 	r = NewReader(bytes.NewReader(buf[:5]))
 	if _, _, err := r.Next(); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("truncated: %v", err)
+	}
+}
+
+// Frames come out the same whether the reader's buffer holds many of them,
+// just one, or not even that, and however the stream is cut into reads.
+func TestFramesThroughAnyBuffer(t *testing.T) {
+	sizes := []int{0, 1, 200, 509, 510, 511, 1500, 0, MaxBodyLen, 3, MaxBodyLen - 1, 700}
+	var stream []byte
+	for i, n := range sizes {
+		stream = AppendFrame(stream, byte(i), bytes.Repeat([]byte{byte(i + 1)}, n))
+	}
+	readers := map[string]func(io.Reader) io.Reader{
+		"whole":    func(r io.Reader) io.Reader { return r },
+		"halves":   iotest.HalfReader,
+		"one byte": iotest.OneByteReader,
+	}
+	for _, size := range []int{16, 512, 64 << 10, 128 << 10} {
+		for name, cut := range readers {
+			r := NewReader(bufio.NewReaderSize(cut(bytes.NewReader(stream)), size))
+			for i, n := range sizes {
+				typ, body, err := r.Next()
+				if err != nil {
+					t.Fatalf("buffer %d, %s: frame %d: %v", size, name, i, err)
+				}
+				if typ != byte(i) || !bytes.Equal(body, bytes.Repeat([]byte{byte(i + 1)}, n)) {
+					t.Fatalf("buffer %d, %s: frame %d is not what was written", size, name, i)
+				}
+			}
+			if _, _, err := r.Next(); err != io.EOF {
+				t.Fatalf("buffer %d, %s: end: %v, want EOF", size, name, err)
+			}
+		}
+	}
+}
+
+// A stream that ends inside a frame says so wherever it ends, and whether
+// or not the frame would have fitted the buffer.
+func TestTruncatedFrames(t *testing.T) {
+	for _, body := range []int{10, 5000} {
+		frame := AppendFrame(nil, TypeData, make([]byte, body))
+		for _, n := range []int{1, 2, 3, 4, len(frame) - 1} {
+			r := NewReader(bufio.NewReaderSize(bytes.NewReader(frame[:n]), 512))
+			if _, _, err := r.Next(); err != io.ErrUnexpectedEOF {
+				t.Fatalf("%d of %d bytes: %v, want ErrUnexpectedEOF", n, len(frame), err)
+			}
+		}
+	}
+}
+
+// A lane has a Reader for as long as it lives, so one that has met only
+// frames that fit its buffer holds nothing beyond that.
+func TestReaderNeedsNoBufferOfItsOwn(t *testing.T) {
+	stream := bytes.NewReader(AppendFrame(nil, TypeData, make([]byte, 1452)))
+	br := bufio.NewReaderSize(stream, 64<<10)
+	const rounds = 100
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range rounds {
+		stream.Seek(0, io.SeekStart)
+		br.Reset(stream)
+		if _, _, err := NewReader(br).Next(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runtime.ReadMemStats(&after)
+	if got := (after.TotalAlloc - before.TotalAlloc) / rounds; got > 1024 {
+		t.Fatalf("a Reader allocates %d bytes on top of its bufio.Reader", got)
 	}
 }
 
