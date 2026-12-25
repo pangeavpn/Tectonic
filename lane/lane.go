@@ -1351,15 +1351,9 @@ func (l *Lane) writeLoop() error {
 			// Absorb keepalives into idle behaviour: hold them a random
 			// while instead of ticking on WireGuard's timer.
 			if wait := l.kaSince.Add(l.kaDelay).Sub(now); wait > 0 {
-				l.mu.Unlock()
-				timer.Reset(wait)
-				select {
-				case <-l.wake:
-				case <-timer.C:
-				case <-l.done:
+				if !l.sleep(timer, wait) {
 					return nil
 				}
-				timer.Stop()
 				continue
 			}
 		}
@@ -1426,19 +1420,15 @@ func (l *Lane) writeLoop() error {
 		// Give a record a moment to fill.
 		if !more && !gated && !held && !paced && !idle && !l.retiring && !l.closing &&
 			l.queued+len(l.ctrl) < shape.MaxRecord-wire.MaxFrameLen/32 {
-			if coalesceUntil.IsZero() {
-				coalesceUntil = now.Add(l.holdFor(now, busy))
+			// What joins the record may be in more of a hurry than what it
+			// was waiting for, so its wait can become shorter, never longer.
+			if until := now.Add(l.holdFor(now, busy)); coalesceUntil.IsZero() || until.Before(coalesceUntil) {
+				coalesceUntil = until
 			}
 			if wait := coalesceUntil.Sub(now); wait > 0 {
-				l.mu.Unlock()
-				timer.Reset(wait)
-				select {
-				case <-l.wake:
-				case <-timer.C:
-				case <-l.done:
+				if !l.sleep(timer, wait) {
 					return nil
 				}
-				timer.Stop()
 				continue
 			}
 		}
@@ -1739,6 +1729,22 @@ func (l *Lane) writeLoop() error {
 			}
 		}
 	}
+}
+
+// sleep is how the writer waits with something queued: for d, or until it is
+// woken. It is called with mu held and lets go of it, and reports false if
+// the lane has ended.
+func (l *Lane) sleep(timer *time.Timer, d time.Duration) bool {
+	l.mu.Unlock()
+	timer.Reset(d)
+	defer timer.Stop()
+	select {
+	case <-l.wake:
+	case <-timer.C:
+	case <-l.done:
+		return false
+	}
+	return true
 }
 
 // pacer spaces a writer's records out at a rate, after a burst. The zero
