@@ -494,7 +494,7 @@ func TestGamingModeRecordsDoNotWaitToFill(t *testing.T) {
 		l := New(a, nil, Options{Role: Server, Urgent: tc.urgent})
 		l.Send(make([]byte, 100))
 		l.mu.Lock()
-		hold := l.holdFor(time.Now(), false)
+		hold := l.holdFor(time.Now(), false, false)
 		l.mu.Unlock()
 		if (hold > 0) != tc.wait {
 			t.Fatalf("urgent %d: a record of one small packet waits %v", tc.urgent, hold)

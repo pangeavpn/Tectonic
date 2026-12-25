@@ -1,6 +1,7 @@
 package lane
 
 import (
+	"math"
 	"net"
 	"runtime"
 	"slices"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/pangeavpn/tectonic/shape"
+	"github.com/pangeavpn/tectonic/wire"
 )
 
 // holdLane returns a started lane that writes through a recordConn, for
@@ -123,4 +125,136 @@ func TestAHurriedPacketShortensARecordsWait(t *testing.T) {
 			t.Errorf("a game's packet waited %v for a bulk record to fill", d)
 		}
 	})
+}
+
+// fullLane returns a lane that has reached its capacity of rate bytes a
+// second, with DATA queued that its pacer is holding back. The round trip is
+// long, so the window stays open.
+func fullLane(t *testing.T, rate float64) (*Lane, *recordConn) {
+	t.Helper()
+	l, rc := pipeLane(t, testProfile())
+	if err := l.Start(nil); err != nil {
+		t.Fatal(err)
+	}
+	waitWrites(t, rc, 1)
+	l.lastData.Store(time.Now().UnixNano())
+	l.rate.Store(math.Float64bits(rate))
+	l.baseRTT.Store(int64(2 * time.Second))
+	l.rateSeen.Store(true)
+	l.late.Store(true)
+	l.full.Store(true)
+	queue(l, 100)
+	// Past the pacer's burst: the second record goes 15 ms in, and the
+	// third not before 100.
+	time.Sleep(40 * time.Millisecond)
+	return l, rc
+}
+
+func TestSmallPacketGoesPastThePacer(t *testing.T) {
+	// At 100 KB/s the pacer leaves about 100 ms between full records. A
+	// ping that arrives meanwhile goes at once, and takes none of the DATA
+	// the pacer is holding with it.
+	l, rc := fullLane(t, 100e3)
+	if d := untilWritten(t, l, rc, 100); d > 40*time.Millisecond {
+		t.Fatalf("a small packet waited %v behind the pacer", d)
+	}
+	sizes := rc.sizes()
+	if got := sizes[len(sizes)-1]; got > 256 {
+		t.Fatalf("the record that carried the small packet is %d bytes: it took DATA with it", got)
+	}
+	// So does a control frame.
+	n := len(sizes)
+	start := time.Now()
+	l.Lost(wire.Lost{Index: 1, Counter: 1, Count: 1})
+	waitWrites(t, rc, n+1)
+	if d := time.Since(start); d > 40*time.Millisecond {
+		t.Fatalf("a control frame waited %v behind the pacer", d)
+	}
+}
+
+func TestMoreDataDoesNotWakeAWriterThatMayNotSendIt(t *testing.T) {
+	l, rc := pipeLane(t, testProfile())
+	lim := &stepLimiter{}
+	lim.hold = true
+	l.limit = lim
+	if err := l.Start(nil); err != nil {
+		t.Fatal(err)
+	}
+	waitWrites(t, rc, 1)
+	// The writer asks the limit again every limitNap, and not for each
+	// packet that joins the queue meanwhile.
+	start := time.Now()
+	const pkts = 200
+	for i := range pkts {
+		l.Send(make([]byte, 1400))
+		for time.Since(start) < time.Duration(i)*50*time.Microsecond {
+			runtime.Gosched()
+		}
+	}
+	most := int(time.Since(start)/limitNap) + 10
+	lim.mu.Lock()
+	defer lim.mu.Unlock()
+	if lim.asked > most {
+		t.Fatalf("the writer woke %d times for %d packets, want at most %d", lim.asked, pkts, most)
+	}
+}
+
+func TestAcknowledgementsPastWaitingDataShareRecords(t *testing.T) {
+	// A transfer both ways: DATA waits its turn, and the acknowledgements
+	// of what is arriving go past it. They wait for each other as they do
+	// when they are all there is to send, rather than go one to a record.
+	lim := &fakeLimiter{hold: true}
+	for _, tc := range []struct {
+		name  string
+		start func(t *testing.T) (*Lane, *recordConn)
+	}{
+		{"pacer", func(t *testing.T) (*Lane, *recordConn) { return fullLane(t, 100e3) }},
+		{"send limit", func(t *testing.T) (*Lane, *recordConn) {
+			l, rc := pipeLane(t, testProfile())
+			l.limit = lim
+			if err := l.Start(nil); err != nil {
+				t.Fatal(err)
+			}
+			waitWrites(t, rc, 1)
+			queue(l, 4)
+			return l, rc
+		}},
+		{"window", func(t *testing.T) (*Lane, *recordConn) {
+			l, rc := pipeLane(t, testProfile())
+			if err := l.Start(nil); err != nil {
+				t.Fatal(err)
+			}
+			waitWrites(t, rc, 1)
+			queue(l, 100) // nothing answers the lane's PINGs
+			time.Sleep(20 * time.Millisecond)
+			if l.windowOpen() {
+				t.Fatal("the window is still open")
+			}
+			return l, rc
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, rc := tc.start(t)
+			before := l.Stats()
+			start := time.Now()
+			const acks = 60
+			for i := range acks {
+				receive(l)
+				l.Send(make([]byte, 96))
+				for time.Since(start) < time.Duration(i+1)*500*time.Microsecond {
+				}
+			}
+			took := time.Since(start)
+			for l.Stats().PacketsSent < before.PacketsSent+acks {
+				if time.Since(start) > 5*time.Second {
+					t.Fatalf("%d of %d acknowledgements went", l.Stats().PacketsSent-before.PacketsSent, acks)
+				}
+				time.Sleep(time.Millisecond)
+			}
+			// One record every ackHold, and one more at each end.
+			if n, want := len(rc.sizes()), int(took/ackHold)+2; uint64(n) > before.RecordsSent+1+uint64(want) {
+				t.Fatalf("%d acknowledgements over %v in %d records, want at most %d", acks, took, uint64(n)-before.RecordsSent-1, want)
+			}
+		})
+	}
 }

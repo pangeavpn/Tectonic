@@ -207,8 +207,8 @@ const (
 	ackHold    = 10 * time.Millisecond
 	ackHoldRTT = 4 // at most a quarter of the round trip
 	// limitNap is the longest the writer sleeps at once while the
-	// session's send limit holds its DATA, so that a small packet or a
-	// control frame that arrives meanwhile goes within that.
+	// session's send limit holds its DATA. What the session's other lanes
+	// report moves the limit, and nothing wakes this one when it does.
 	limitNap = 2 * time.Millisecond
 )
 
@@ -327,6 +327,7 @@ type Lane struct {
 	retiring   bool      // no new DATA; drain, then close_notify
 	closing    bool      // a CLOSE is queued; stop after sending it
 	started    bool
+	napping    bool // the writer is waiting for something that more DATA does not change
 
 	wake        chan struct{}
 	monitorWake chan struct{}
@@ -647,7 +648,8 @@ func (l *Lane) Send(pkt []byte) bool {
 			return false
 		}
 	}
-	if len(pkt) <= l.urgent && !ka && len(l.small) < smallQueueMax {
+	small := len(pkt) <= l.urgent && !ka && len(l.small) < smallQueueMax
+	if small {
 		l.small = append(l.small, copyPacket(pkt))
 	} else {
 		l.data = append(l.data, copyPacket(pkt))
@@ -664,8 +666,11 @@ func (l *Lane) Send(pkt []byte) bool {
 		l.lastActive = now
 	}
 	l.queuedA.Store(int64(l.queued))
+	wake := small || !l.napping
 	l.mu.Unlock()
-	l.signal(l.wake)
+	if wake {
+		l.signal(l.wake)
+	}
 	l.kickMonitor()
 	return true
 }
@@ -1042,12 +1047,31 @@ func recordHold(rtt time.Duration, busy, small, receiving bool) time.Duration {
 	}
 }
 
-// holdFor is how long the record being built waits for more (see recordHold). Called with mu held.
-func (l *Lane) holdFor(now time.Time, busy bool) time.Duration {
-	if l.urgent > smallMax && len(l.small) > 0 {
+// holdFor is how long the record being built waits for more (see recordHold).
+// barred is whether the queue's DATA must stay behind, so that the record
+// carries small packets alone. Called with mu held.
+func (l *Lane) holdFor(now time.Time, busy, barred bool) time.Duration {
+	small := len(l.small) > 0
+	if l.urgent > smallMax && small {
 		return 0 // a game's packet has no train to wait for, and waiting is its latency
 	}
-	return recordHold(l.RTT(), busy, len(l.small) > 0, len(l.data) == 0 && l.receiving(now))
+	acks := small && (barred || len(l.data) == 0) && l.receiving(now)
+	if barred && !acks {
+		return 0 // nor does anything else that goes past waiting DATA
+	}
+	return recordHold(l.RTT(), busy, small, acks)
+}
+
+// mayFill reports whether the record being built has room worth waiting to
+// fill. Past DATA that must stay behind, only acknowledgements wait for more
+// (see holdFor), and not once a control frame can take them along. Called
+// with mu held.
+func (l *Lane) mayFill(barred bool) bool {
+	const enough = shape.MaxRecord - wire.MaxFrameLen/32
+	if barred {
+		return len(l.ctrl) == 0 && len(l.small)*(wire.HeaderLen+smallMax) < enough
+	}
+	return l.queued+len(l.ctrl) < enough
 }
 
 func (l *Lane) String() string { return fmt.Sprintf("lane %d (%s)", l.id, l.role) }
@@ -1327,6 +1351,7 @@ func (l *Lane) writeLoop() error {
 			ackWaits = false
 		}
 		l.mu.Lock()
+		l.napping = false
 		if len(carry) == 0 && len(l.ctrl) == 0 && len(l.data) == 0 && len(l.small) == 0 {
 			retiring := l.retiring
 			l.mu.Unlock()
@@ -1371,62 +1396,47 @@ func (l *Lane) writeLoop() error {
 		// may do while this side still has DATA queued. The lane takes no
 		// new DATA by then, so what is left goes to the socket as it is.
 		gated := !l.lowat && !l.closing && !l.retiring && len(l.data) > 0 && !l.windowOpen()
-		if gated && !tail && len(l.ctrl) == 0 && len(l.small) == 0 && !l.needCoverPing() {
-			l.mu.Unlock()
-			select {
-			case <-l.wake: // a PONG opened the window, or new control frames
-			case <-l.done:
+		// DATA waits as well while the session is over its send limit and,
+		// on a lane at its capacity, while it is ahead of the pacer. wait
+		// is how long that lasts, or 0 for the window, which opens with a
+		// PONG and not with time.
+		held, paced := false, false
+		var wait time.Duration
+		if l.limit != nil && !l.closing && len(l.data) > 0 {
+			wait = min(l.limit.Wait(now), limitNap)
+			held = wait > 0
+		}
+		if l.full.Load() && !gated && !l.closing && len(l.data) > 0 {
+			d := pace.wait(now, paceGain*l.Rate())
+			paced = d > 0
+			wait = max(wait, d)
+		}
+		if gated {
+			wait = 0
+		}
+		// Whichever holds DATA back, control frames and small packets go
+		// past it. While it does, more DATA is no reason to wake.
+		barred := gated || held || paced
+		cover := gated && l.needCoverPing()
+		l.napping = barred
+		if barred && !tail && !cover && len(l.ctrl) == 0 && len(l.small) == 0 {
+			if !l.sleep(timer, wait) {
 				return nil
 			}
 			continue
 		}
-		// The session's send limit: DATA waits its turn. Control frames
-		// and small packets go regardless.
-		held := false
-		if l.limit != nil && !l.closing && len(l.data) > 0 {
-			if wait := l.limit.Wait(now); wait > 0 {
-				if !tail && len(l.ctrl) == 0 && len(l.small) == 0 {
-					l.mu.Unlock()
-					timer.Reset(min(wait, limitNap))
-					select {
-					case <-timer.C:
-					case <-l.done:
-						return nil
-					}
-					timer.Stop()
-					continue
-				}
-				held = true
-			}
-		}
-		// paced is set when the pacer holds DATA back from a record that
-		// goes anyway, with the end of a packet.
-		paced := false
-		if l.full.Load() && !gated && !l.closing && len(l.ctrl) == 0 && len(l.small) == 0 && len(l.data) > 0 {
-			if wait := pace.wait(now, paceGain*l.Rate()); wait > 0 && tail {
-				paced = true
-			} else if wait > 0 {
-				l.mu.Unlock()
-				timer.Reset(wait)
-				select {
-				case <-timer.C:
-				case <-l.done:
-					return nil
-				}
-				timer.Stop()
-				continue
-			}
-		}
 		// Give a record a moment to fill.
-		if !more && !gated && !held && !paced && !idle && !l.retiring && !l.closing &&
-			l.queued+len(l.ctrl) < shape.MaxRecord-wire.MaxFrameLen/32 {
+		if !more && !idle && !cover && !l.retiring && !l.closing && l.mayFill(barred) {
 			// What joins the record may be in more of a hurry than what it
 			// was waiting for, so its wait can become shorter, never longer.
-			if until := now.Add(l.holdFor(now, busy)); coalesceUntil.IsZero() || until.Before(coalesceUntil) {
+			if until := now.Add(l.holdFor(now, busy, barred)); coalesceUntil.IsZero() || until.Before(coalesceUntil) {
 				coalesceUntil = until
 			}
-			if wait := coalesceUntil.Sub(now); wait > 0 {
-				if !l.sleep(timer, wait) {
+			if hold := coalesceUntil.Sub(now); hold > 0 {
+				if wait > 0 {
+					hold = min(hold, wait) // the DATA may go with it by then
+				}
+				if !l.sleep(timer, hold) {
 					return nil
 				}
 				continue
@@ -1434,7 +1444,7 @@ func (l *Lane) writeLoop() error {
 		}
 		coalesceUntil = time.Time{}
 		// The DATA a record may take beyond the end of a packet.
-		dataOK := !gated && !held && !paced
+		dataOK := !barred
 		tailRec := tail
 		tail = false
 
@@ -1603,7 +1613,7 @@ func (l *Lane) writeLoop() error {
 		data := pkts > 0 || carried > 0
 		mode := pl.Mode(queuedBefore, idle)
 		switch {
-		case gated, held, !data:
+		case barred, !data:
 			// Control frames with no DATA to ride with are padded as an
 			// interactive record is, whatever the lane is carrying. The
 			// few bytes a bulk record takes are for whole packets, whose
@@ -1731,13 +1741,15 @@ func (l *Lane) writeLoop() error {
 	}
 }
 
-// sleep is how the writer waits with something queued: for d, or until it is
-// woken. It is called with mu held and lets go of it, and reports false if
-// the lane has ended.
+// sleep is how the writer waits with something queued: for d, or if d is 0
+// for as long as it takes, or until it is woken. It is called with mu held
+// and lets go of it, and reports false if the lane has ended.
 func (l *Lane) sleep(timer *time.Timer, d time.Duration) bool {
 	l.mu.Unlock()
-	timer.Reset(d)
-	defer timer.Stop()
+	if d > 0 {
+		timer.Reset(d)
+		defer timer.Stop()
+	}
 	select {
 	case <-l.wake:
 	case <-timer.C:
