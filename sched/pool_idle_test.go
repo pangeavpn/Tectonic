@@ -189,3 +189,129 @@ func TestPoolShrinksAtTheMomentDrawnNotOnTheTickAfter(t *testing.T) {
 		}
 	}
 }
+
+// While WireGuard sends keepalives it wants to be reached, and the node cannot dial a client: an idle
+// tunnel's last lane then closes only once another has taken over. No lane stays open for long either.
+func TestPoolReplacesAnIdleLaneBeforeItCloses(t *testing.T) {
+	d := newFakeDialer()
+	d.welcome = 1
+	p := newTestPool(t, d, PoolConfig{
+		BaseLanes: 1,
+		Profiles:  idleTimings(t, 100*time.Millisecond, 150*time.Millisecond),
+		Churn:     Churn{Overlap: 20 * time.Millisecond, MaxOverlap: 100 * time.Millisecond},
+	})
+	lanes := []*fakeLane{d.next(t)}
+	opened := []time.Time{time.Now()}
+	for start := time.Now(); time.Since(start) < 2*time.Second; time.Sleep(2 * time.Millisecond) {
+		p.Send(keepalive())
+		select {
+		case l := <-d.lanes:
+			if l.req.Reason != "idle" || !l.req.Join {
+				t.Fatalf("lane %d was dialed with %+v", len(lanes)+1, l.req)
+			}
+			lanes, opened = append(lanes, l), append(opened, time.Now())
+		default:
+		}
+		up := 0
+		for i, l := range lanes {
+			if !l.wasRetired() {
+				up++
+				if age := time.Since(opened[i]); age > time.Second {
+					t.Fatalf("an idle lane is still open after %v", age)
+				}
+			}
+		}
+		if up == 0 {
+			t.Fatalf("no lane open %v in, after %d lanes", time.Since(start), len(lanes))
+		}
+	}
+	if len(lanes) < 4 || len(lanes) > 9 {
+		t.Fatalf("%d lanes in 2 s, want one about every 250 ms or a little more", len(lanes))
+	}
+}
+
+// An idle lane's successor logs in at a drawn moment, and the lane itself must not then close at the same
+// offset from it every time: nothing else happens on an idle tunnel to vary that.
+func TestPoolClosesAnIdleLaneAtADrawnMoment(t *testing.T) {
+	const (
+		sessions = 16
+		overlap  = 50 * time.Millisecond
+		most     = 1200 * time.Millisecond
+	)
+	profiles := idleTimings(t, 50*time.Millisecond, 100*time.Millisecond)
+	results := make(chan time.Duration, sessions)
+	for range sessions {
+		d := newFakeDialer()
+		d.welcome = 1
+		p := NewPool(PoolConfig{
+			Dial: d.dial, Profiles: profiles, BaseLanes: 1,
+			Churn: Churn{Overlap: overlap, MaxOverlap: most},
+		})
+		t.Cleanup(func() { p.Close() })
+		go func() {
+			old := <-d.lanes
+			for {
+				p.Send(keepalive())
+				select {
+				case <-d.lanes:
+					start := time.Now()
+					for !old.wasRetired() && time.Since(start) < 10*time.Second {
+						time.Sleep(time.Millisecond)
+					}
+					results <- time.Since(start).Round(time.Millisecond)
+					return
+				case <-time.After(20 * time.Millisecond):
+				}
+			}
+		}()
+	}
+	var after []time.Duration
+	for range sessions {
+		after = append(after, <-results)
+	}
+	slices.Sort(after)
+	t.Logf("the old lane closed after: %v", after)
+	if after[0] < overlap {
+		t.Errorf("a lane closed %v after its successor logged in, sooner than the overlap of %v", after[0], overlap)
+	}
+	if last := after[len(after)-1]; last > overlap+most+activeTick {
+		t.Errorf("a lane was still open %v after its successor logged in", last)
+	}
+	// Sixteen draws over 1.2 s hardly ever fall within 400 ms of each other. Closes on the pool's tick
+	// would, or would bunch on its half-second grid.
+	if spread := after[len(after)-1] - after[0]; spread < 400*time.Millisecond {
+		t.Errorf("every lane closed within %v of the same moment", spread)
+	}
+	onGrid := 0
+	for _, a := range after {
+		if off := a % activeTick; off < 20*time.Millisecond || off > activeTick-20*time.Millisecond {
+			onGrid++
+		}
+	}
+	if onGrid > sessions/2 {
+		t.Errorf("%d of %d lanes closed on the pool's tick", onGrid, sessions)
+	}
+}
+
+// If the replacement can't be dialed, the lane there is stays.
+func TestPoolKeepsAnIdleLaneItCannotReplace(t *testing.T) {
+	d := newFakeDialer()
+	d.welcome = 1
+	p := newTestPool(t, d, PoolConfig{BaseLanes: 1, Profiles: idleTimings(t, 50*time.Millisecond, 100*time.Millisecond)})
+	l := d.next(t)
+	d.mu.Lock()
+	d.fail = 1 << 20
+	d.mu.Unlock()
+	for start := time.Now(); time.Since(start) < 800*time.Millisecond; time.Sleep(5 * time.Millisecond) {
+		p.Send(keepalive())
+		if l.wasRetired() {
+			t.Fatalf("the only lane closed after %v with nothing to take over from it", time.Since(start))
+		}
+	}
+	d.mu.Lock()
+	failed := 1<<20 - d.fail
+	d.mu.Unlock()
+	if failed == 0 {
+		t.Fatal("no replacement was tried")
+	}
+}

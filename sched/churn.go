@@ -38,7 +38,8 @@ type Churn struct {
 	// lane must then have carried nothing. A new connection takes the
 	// traffic only as fast as TCP lets it grow, which next to a busy
 	// connection can take many seconds, so an old lane that is still
-	// carrying something stays, up to MaxOverlap or BytesMax in all.
+	// carrying something stays, up to MaxOverlap or BytesMax in all. An idle
+	// lane carries nothing, and stays for a time drawn up to MaxOverlap.
 	Overlap    time.Duration
 	MaxOverlap time.Duration
 }

@@ -61,7 +61,7 @@ type DialRequest struct {
 	// node, whose send limit then stands down too.
 	Capped bool
 	// Reason says why the lane is wanted, for logs: "first", "pool",
-	// "churn", "probe", "reopen" or "reconnect".
+	// "churn", "idle", "probe", "reopen" or "reconnect".
 	Reason string
 }
 
@@ -170,6 +170,7 @@ type Pool struct {
 	done   chan struct{}
 
 	lastActive atomic.Int64 // unix ns of the last non-keepalive packet either way
+	lastKA     atomic.Int64 // unix ns of the last keepalive sent
 
 	mu        sync.Mutex
 	pending   [][]byte
@@ -202,7 +203,7 @@ type Pool struct {
 	idleFor     time.Time     // the activity mark idleClose was drawn for
 	idleClose   time.Duration // how long after it the last lane closes
 	idleShrink  time.Duration // how long after the last real packet the pool shrinks to one lane
-	lastReopen  time.Time
+	lastReopen  time.Time     // when a lane was last opened for an idle tunnel
 	dormantAt   time.Time
 	reopenAfter time.Duration
 	thr         *throttle
@@ -225,6 +226,7 @@ type laneState struct {
 	retiring    bool
 	replacing   *laneState // the lane this one replaces, until it takes over
 	handoverAt  time.Time  // the earliest the lane it replaces may retire
+	idle        bool       // opened to replace an idle tunnel's last lane
 	carried     uint64     // payload bytes either way when last looked at, once a replacement is up
 	quietSince  time.Time  // since when that has not changed
 	replacement bool       // a replacement for this lane is being dialed or is up
@@ -303,7 +305,9 @@ func NewPool(cfg PoolConfig) *Pool {
 // idle, and only the latest is kept.
 func (p *Pool) Send(pkt []byte) {
 	ka := shape.IsKeepalive(pkt)
-	if !ka {
+	if ka {
+		p.lastKA.Store(time.Now().UnixNano())
+	} else {
 		p.lastActive.Store(time.Now().UnixNano())
 	}
 	if p.sched.Send(pkt) || p.sched.Len() > 0 {
@@ -558,6 +562,7 @@ func (p *Pool) maintain(now time.Time) time.Duration {
 
 	// How many lanes the pool wants.
 	target := 0
+	renew := false // the last lane has reached the end of its idle time and wants a replacement
 	switch {
 	case !p.haveSession:
 		target = 1 // one lane until the session exists
@@ -577,6 +582,16 @@ func (p *Pool) maintain(now time.Time) time.Duration {
 		target = max(1, min(live, p.baseLanes+p.thr.extra, p.maxLanes))
 	case now.Sub(idleRef) < p.idleClose:
 		target = 1 // idle: shrink to a single lane
+	case p.liveCount() > 0 && time.Unix(0, p.lastKA.Load()).Sub(lastActive) >= pl.IdleAfter():
+		// Idle long enough for the last lane to close, but WireGuard goes
+		// on sending keepalives: it wants to be reached. The node can't
+		// dial the client, so with no lane open a message to it would wait
+		// for the next one. A fresh lane opens first and this one closes
+		// after it, so there is always one, and none stays open for hours.
+		target = 1
+		if renew = live == 1; !renew {
+			p.lastReopen = now // the one there is has died: the next starts afresh
+		}
 	default:
 		// Idle long enough: close the last lane. While no lane is open,
 		// keepalives are held, and a fresh lane carries them after a
@@ -647,15 +662,28 @@ func (p *Pool) maintain(now time.Time) time.Duration {
 	// and TCP outside slow start grows too slowly for the tunnel not to
 	// stall meanwhile. It stays no longer than MaxOverlap, and not once it
 	// has carried the most any lane's byte budget can be.
+	//
+	// An idle tunnel has no traffic to move, so there the moment is drawn
+	// (see welcomed), and the pool wakes at it.
 	for st := range p.lanes {
 		old := st.replacing
-		if old == nil || !st.welcomed || now.Before(st.handoverAt) {
+		if old == nil || !st.welcomed {
+			continue
+		}
+		wait := st.handoverAt.Sub(now)
+		if wait > 0 && !st.idle {
 			continue
 		}
 		if _, ok := p.lanes[old]; ok {
 			s := old.l.Stats()
 			if c := s.DataSent + s.DataRecv; c != old.carried || old.quietSince.IsZero() {
 				old.carried, old.quietSince = c, now
+			}
+			if wait > 0 {
+				if wake <= 0 || wait < wake {
+					wake = wait
+				}
+				continue
 			}
 			quiet := now.Sub(old.quietSince) >= p.churn.Overlap
 			spent := now.Sub(st.handoverAt) >= p.churn.MaxOverlap ||
@@ -670,16 +698,22 @@ func (p *Pool) maintain(now time.Time) time.Duration {
 
 	// Lane churn: replace lanes nearing the end of their lifetime, or of
 	// their byte budget if they are old enough (see Churn), but not while
-	// idle; an idle lane closes soon anyway.
-	if active && p.mayDial(now) {
+	// idle: an idle lane has a time of its own, drawn above.
+	if (active || renew) && p.mayDial(now) {
 		for st := range p.lanes {
 			if !st.welcomed || st.retiring || st.replacement || st.replacing != nil {
 				continue
 			}
 			s := st.l.Stats()
-			if p.churn.due(st.life, now.Sub(st.upAt), s.BytesSent+s.BytesRecv) {
+			if renew || p.churn.due(st.life, now.Sub(st.upAt), s.BytesSent+s.BytesRecv) {
+				reason := "churn"
+				if renew {
+					// The next lane's idle time runs from here. So does this
+					// one's, should the dial fail.
+					reason, p.lastReopen = "idle", now
+				}
 				st.replacement = true
-				p.dial(now, "churn", st)
+				p.dial(now, reason, st)
 				break
 			}
 		}
@@ -914,6 +948,7 @@ func (p *Pool) dialed(ref *laneRef, req DialRequest, replaces *laneState, l Pool
 		src:  p.source(ref),
 		life: p.churn.draw(p.rng),
 		upAt: now,
+		idle: req.Reason == "idle",
 		replacing: func() *laneState {
 			if replaces != nil {
 				if _, ok := p.lanes[replaces]; ok {
@@ -1025,7 +1060,14 @@ func (p *Pool) welcomed(st *laneState) {
 		// The replacement takes the traffic from now on, as fast as its
 		// connection's slow start allows, while the old lane carries the
 		// rest; the old lane goes once the new one has had time to ramp up.
-		st.handoverAt = time.Now().Add(max(p.churn.Overlap, overlapRTTs*st.l.BaseRTT()))
+		overlap := max(p.churn.Overlap, overlapRTTs*st.l.BaseRTT())
+		if st.idle {
+			// With no traffic to vary it, the old lane would close at the
+			// same offset from the new one's login every time, for as long
+			// as the device is idle.
+			overlap += time.Duration(p.rng.Float64() * float64(p.churn.MaxOverlap))
+		}
+		st.handoverAt = time.Now().Add(overlap)
 	}
 	p.refreshScheduler()
 }
