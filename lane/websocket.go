@@ -52,6 +52,10 @@ const wsResponseLimit = 256 << 10
 
 var errWSResponseTooLong = errors.New("response headers too long")
 
+// ErrUpgradeRefused means a CDN lane's WebSocket upgrade got an answer other than 101: TLS
+// reached the edge, and it is the edge, or the node behind it, that turned the lane away.
+var ErrUpgradeRefused = errors.New("lane: websocket upgrade refused")
+
 // cappedReader reads at most left bytes, until it is lifted.
 type cappedReader struct {
 	r      io.Reader
@@ -129,7 +133,7 @@ func clientWebSocket(conn net.Conn, host, path, userAgent string) (*wsConn, stri
 	capped.lift()
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusSwitchingProtocols {
-		return nil, "", fmt.Errorf("lane: websocket handshake: status %s", resp.Status)
+		return nil, "", fmt.Errorf("%w: status %s", ErrUpgradeRefused, resp.Status)
 	}
 	if !headerHas(resp.Header, "Upgrade", "websocket") || !headerHas(resp.Header, "Connection", "upgrade") {
 		return nil, "", errors.New("lane: websocket handshake: not an upgrade")

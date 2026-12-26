@@ -34,6 +34,14 @@ const (
 	modeFailLimit = 2
 )
 
+// A network that drops ECH would take the CDN lanes with it, so one that fails over ECH is
+// dialed again without, which names the CDN host in the clear. After echFailLimit lanes in a
+// row that only got through that way, lanes on the network leave ECH out for echOffFor.
+const (
+	echFailLimit = 2
+	echOffFor    = 30 * time.Minute
+)
+
 // When a censor blocks the cover domain, its ClientHello is reset or goes
 // unanswered. Some censors then block everything between the client and
 // that address and port for a while: the GFW does this for 90 to 180 s
@@ -136,6 +144,9 @@ type dialer struct {
 	// stallMin and stallMax are modeStallMin and modeStallMax, here so that
 	// tests can shorten them.
 	stallMin, stallMax time.Duration
+	// echTimeout is how long a CDN lane has over ECH before it is dialed without: short of the
+	// pool's dial timeout, which the second attempt has the rest of. Tests shorten it.
+	echTimeout time.Duration
 
 	mu            sync.Mutex
 	rng           *rand.Rand
@@ -148,6 +159,10 @@ type dialer struct {
 	provenCDN     bool // onCDN when a lane last logged in
 	lastDirectTry time.Time
 	modeFails     int
+	// echFails counts, per network, the CDN lanes in a row that needed ECH left out, and
+	// echOff is until when they leave it out.
+	echFails map[string]int
+	echOff   map[string]time.Time
 	// ownBlocked and quiet are, per network, until when the cover domain
 	// is not tried (see ownBlockedFor), and until when no direct lane is
 	// (see residualWait). intercepted is until when no CDN lane is (see
@@ -203,6 +218,9 @@ func newDialer(cfg Config) (*dialer, error) {
 		modes:       cfg.Modes,
 		stallMin:    modeStallMin,
 		stallMax:    modeStallMax,
+		echTimeout:  8 * time.Second,
+		echFails:    map[string]int{},
+		echOff:      map[string]time.Time{},
 		ownBlocked:  map[string]time.Time{},
 		quiet:       map[string]time.Time{},
 		intercepted: map[string]time.Time{},
@@ -509,27 +527,8 @@ func (d *dialer) dial(ctx context.Context, req sched.DialRequest) (sched.PoolLan
 		}
 		cfg.ServerName = cdn.Host
 		cfg.Path = cdn.Path
-		cfg.ECHConfigList = cdn.ECH
 		cfg.NoTrustAnchors = unlisted
-		l, err := lane.Dial(ctx, cfg)
-		var rejected *utls.ECHRejectionError
-		if errors.As(err, &rejected) && len(rejected.RetryConfigList) > 0 {
-			// The CDN has moved to another key, and says which: once, as a browser does.
-			cfg.ECHConfigList = rejected.RetryConfigList
-			l, err = lane.Dial(ctx, cfg)
-		}
-		if errors.Is(err, lane.ErrCertificate) && !unlisted {
-			// The edge may have picked a certificate for the roots Chrome says it has, which this
-			// device need not have: once more, without saying so. The lanes after that resume its TLS
-			// session, which needs no certificate, so they can say so again. Where the edge does not
-			// resume, each would fail first: from the second on, none says so.
-			cfg.NoTrustAnchors = true
-			if l, err = lane.Dial(ctx, cfg); err == nil {
-				d.mu.Lock()
-				d.unlistedOK++
-				d.mu.Unlock()
-			}
-		}
+		l, err := d.dialCDN(ctx, cfg, cdn.ECH, network)
 		if err == nil || !abandoned(ctx) {
 			d.watch(l, err, lane.CDN, Choice{}, network)
 		}
@@ -553,6 +552,69 @@ func (d *dialer) dial(ctx context.Context, req sched.DialRequest) (sched.PoolLan
 	d.release(l, err, release)
 	d.watch(l, err, lane.Direct, c, network)
 	return poolLane(l, err)
+}
+
+// dialCDN opens a CDN lane, over ECH where the route has a config for it and the network
+// has not been dropping it.
+func (d *dialer) dialCDN(ctx context.Context, cfg lane.DialConfig, ech []byte, network string) (*lane.Lane, error) {
+	d.mu.Lock()
+	if time.Now().Before(d.echOff[network]) {
+		ech = nil
+	}
+	d.mu.Unlock()
+	if len(ech) == 0 {
+		return d.dialEdge(ctx, cfg)
+	}
+	cfg.ECHConfigList = ech
+	echCtx, cancel := context.WithTimeout(ctx, d.echTimeout)
+	l, err := d.dialEdge(echCtx, cfg)
+	cancel()
+	switch {
+	case err == nil:
+		d.mu.Lock()
+		delete(d.echFails, network)
+		d.mu.Unlock()
+		return l, nil
+	// A certificate that fails the check has its own meaning (see interceptedFor), and a
+	// refused upgrade came through ECH: neither is helped by naming the host in the clear.
+	case ctx.Err() != nil, errors.Is(err, lane.ErrCertificate), errors.Is(err, lane.ErrUpgradeRefused):
+		return nil, err
+	}
+	d.log.Info("CDN lane failed over ECH; dialing without it", "err", err)
+	cfg.ECHConfigList = nil
+	if l, err = d.dialEdge(ctx, cfg); err == nil {
+		d.mu.Lock()
+		if d.echFails[network]++; d.echFails[network] >= echFailLimit {
+			d.echOff[network] = time.Now().Add(echOffFor)
+			delete(d.echFails, network)
+		}
+		d.mu.Unlock()
+	}
+	return l, err
+}
+
+// dialEdge is one attempt at a CDN lane, with the retries a browser makes.
+func (d *dialer) dialEdge(ctx context.Context, cfg lane.DialConfig) (*lane.Lane, error) {
+	l, err := lane.Dial(ctx, cfg)
+	var rejected *utls.ECHRejectionError
+	if errors.As(err, &rejected) && len(rejected.RetryConfigList) > 0 {
+		// The CDN has moved to another key, and says which: once, as a browser does.
+		cfg.ECHConfigList = rejected.RetryConfigList
+		l, err = lane.Dial(ctx, cfg)
+	}
+	if errors.Is(err, lane.ErrCertificate) && !cfg.NoTrustAnchors {
+		// The edge may have picked a certificate for the roots Chrome says it has, which this
+		// device need not have: once more, without saying so. The lanes after that resume its TLS
+		// session, which needs no certificate, so they can say so again. Where the edge does not
+		// resume, each would fail first: from the second on, none says so.
+		cfg.NoTrustAnchors = true
+		if l, err = lane.Dial(ctx, cfg); err == nil {
+			d.mu.Lock()
+			d.unlistedOK++
+			d.mu.Unlock()
+		}
+	}
+	return l, err
 }
 
 // abandoned reports whether a dial's caller gave up on it: the pool

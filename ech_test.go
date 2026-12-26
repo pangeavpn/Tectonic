@@ -179,3 +179,65 @@ func TestCDNLaneWhoseEdgePicksByTrustAnchors(t *testing.T) {
 		})
 	}
 }
+
+// A network that drops ClientHellos with ECH, or an edge that has turned it off, must not cost
+// the client the CDN: the lane is dialed again without.
+func TestCDNLanesGoWithoutECHWhereItFails(t *testing.T) {
+	const host, public = "edge.cdn.test", "cdn-public.test"
+	for _, edgeHasKey := range []bool{true, false} {
+		edgeSecret := []byte("edge")
+		n := startNode(t, "127.0.0.1:9", func(c *server.Config) {
+			c.CDN = &server.CDNConfig{Path: "/static/socket", Verify: server.EdgeHeader("Edge-Signature", edgeSecret, nil)}
+		})
+		key, list := echKey(t, public)
+		var mods []func(*tls.Config)
+		if edgeHasKey {
+			mods = append(mods, func(c *tls.Config) { c.EncryptedClientHelloKeys = []tls.EncryptedClientHelloKey{key} })
+		}
+		p := n.profile(t)
+		p.CDN = &tectonic.CDNRoute{Host: host, Path: "/static/socket", ECH: list, Edge: edge(t, n.addr, edgeSecret, mods...)}
+		var dropped atomic.Int32
+		c, err := tectonic.Dial(context.Background(), tectonic.Config{
+			Profile: p, RootCAs: certs().roots, SNIMode: tectonic.SNIOwn,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if addr == n.addr {
+					return nil, errors.New("connection timed out")
+				}
+				conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+				if err != nil || !edgeHasKey {
+					return conn, err
+				}
+				return dropNamed{conn, []byte(public), &dropped}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		err = c.WaitForSession(ctx, 0)
+		cancel()
+		c.Close()
+		if err != nil {
+			t.Fatalf("edge with a key %v: %v", edgeHasKey, err)
+		}
+		if edgeHasKey && dropped.Load() == 0 {
+			t.Fatal("no ClientHello went over ECH")
+		}
+	}
+}
+
+// dropNamed resets a connection that writes name.
+type dropNamed struct {
+	net.Conn
+	name    []byte
+	dropped *atomic.Int32
+}
+
+func (c dropNamed) Write(b []byte) (int, error) {
+	if bytes.Contains(b, c.name) {
+		c.dropped.Add(1)
+		c.Conn.Close()
+		return 0, errors.New("connection reset")
+	}
+	return c.Conn.Write(b)
+}
