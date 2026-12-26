@@ -97,3 +97,29 @@ func TestWebSocketCapEndsWithTheResponse(t *testing.T) {
 		t.Fatal("the response leaked into the lane's bytes")
 	}
 }
+
+// A peer that sends nothing but empty frames is dropped. Pings between data, however many in
+// all, are not held against it.
+func TestWebSocketGivesUpOnFramesWithNothingInThem(t *testing.T) {
+	empty := []byte{0x80 | opBinary, 0}
+	ping := []byte{0x80 | opPong, 0}
+	data := []byte{0x80 | opBinary, 1, 'x'}
+	read := func(stream []byte) (int, error) {
+		c := &wsConn{br: bufio.NewReader(bytes.NewReader(stream)), client: true}
+		b, err := io.ReadAll(c)
+		return len(b), err
+	}
+	var steady []byte
+	for range 3 {
+		steady = append(steady, bytes.Repeat(ping, wsIdleFrames-1)...)
+		steady = append(steady, data...)
+	}
+	if n, err := read(steady); n != 3 || err != nil {
+		t.Fatalf("pings between data: read %d bytes, %v", n, err)
+	}
+	for _, frame := range [][]byte{empty, ping} {
+		if _, err := read(bytes.Repeat(frame, 4*wsIdleFrames)); !errors.Is(err, errWSIdleFrames) {
+			t.Fatalf("frames %x alone: %v, want %v", frame, err, errWSIdleFrames)
+		}
+	}
+}

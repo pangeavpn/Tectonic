@@ -242,10 +242,22 @@ func (c *wsConn) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// wsIdleFrames is the most frames in a row that may carry none of the
+// stream: empty data frames and control frames. An edge's keep-alive pings
+// come between data, never this many without any.
+const wsIdleFrames = 1024
+
+var errWSIdleFrames = errors.New("lane: websocket frames carry no data")
+
 // nextFrame reads frame headers until a data frame with a payload begins,
-// answering control frames on the way.
+// answering control frames on the way. It gives up on a peer that sends
+// frame after frame with nothing in them: a lane is reaped for bringing no
+// data, but until then each such frame would keep its reader busy.
 func (c *wsConn) nextFrame() error {
-	for {
+	for idle := 0; ; idle++ {
+		if idle >= wsIdleFrames {
+			return errWSIdleFrames
+		}
 		var hdr [2]byte
 		if _, err := io.ReadFull(c.br, hdr[:]); err != nil {
 			return err
