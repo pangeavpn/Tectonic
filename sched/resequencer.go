@@ -1,8 +1,10 @@
 package sched
 
 import (
+	"cmp"
 	"encoding/binary"
 	"math"
+	"slices"
 	"sync"
 	"time"
 )
@@ -69,6 +71,8 @@ const (
 	IdleHoldMin = 20 * time.Millisecond
 	IdleHoldMax = 150 * time.Millisecond
 	activeMin   = 50 * time.Millisecond
+	// expireGap is the least time between two runs of the hold timer.
+	expireGap = time.Millisecond
 	// lightMax is the largest packet that is no sign of a transfer: a
 	// WireGuard packet around 560 bytes, as a game or a call sends. A TCP
 	// connection that learns no larger size sends 576, which are 608 here.
@@ -174,9 +178,16 @@ type reflow struct {
 	index uint32
 	next  uint64 // the counter expected next
 	seen  uint64
-	// q[head:] is ascending by counter, all above next.
-	q    []heldPkt
+	// q[head:] names the waiting packets' places in pkts, ascending by
+	// counter, all above next; free names the empty places. A packet stays
+	// where it is put and only its number moves to make room for one that
+	// comes before it. A lane can send counters in any order, and moving the
+	// packets themselves, over a hundred bytes each, made one that sent them
+	// backwards cost the node most of a megabyte of copying a packet.
+	q    []int32
 	head int
+	pkts []heldPkt
+	free []int32
 	// While packets wait: the counter they began to wait for, when the
 	// first of them arrived and when its short wait ends, and whether the
 	// lanes have been looked at since (see quiet).
@@ -275,7 +286,7 @@ func (s *Source) Push(pkt []byte, rtt time.Duration) {
 		f.next = ctr + 1
 	default:
 		i, dup := f.find(ctr)
-		if dup && !f.q[i].lost {
+		if dup && !f.pkts[f.q[i]].lost {
 			r.stats.Late++
 			break
 		}
@@ -290,8 +301,9 @@ func (s *Source) Push(pkt []byte, rtt time.Duration) {
 		if dup {
 			// The sender said it had dropped this one, and sent it
 			// after all.
-			r.heldSz -= len(f.q[i].buf)
-			f.q[i] = h
+			p := &f.pkts[f.q[i]]
+			r.heldSz -= len(p.buf)
+			*p = h
 		} else {
 			f.insert(i, h)
 			r.held++
@@ -390,7 +402,7 @@ func (r *Resequencer) oldestWaiting() *reflow {
 		if f.len() == 0 {
 			continue
 		}
-		if out == nil || f.q[f.head].at.Before(out.q[out.head].at) {
+		if out == nil || f.at(0).at.Before(out.at(0).at) {
 			out = f
 		}
 	}
@@ -481,7 +493,7 @@ func (r *Resequencer) flow(idx uint32, ctr uint64) int {
 		r.flush(&r.flows[i])
 	}
 	f := &r.flows[i]
-	*f = reflow{used: true, index: idx, seen: r.clock, q: f.q[:0]}
+	*f = reflow{used: true, index: idx, seen: r.clock, q: f.q[:0], pkts: f.pkts[:0], free: f.free[:0]}
 	if ctr >= startWindow {
 		f.next = ctr
 	}
@@ -508,10 +520,10 @@ func (r *Resequencer) settle(fi int) {
 		if low <= f.next {
 			return
 		}
-		to := min(low, f.q[f.head].ctr)
+		to := min(low, f.at(0).ctr)
 		r.stats.Skipped += to - f.next
 		f.next = to
-		if to != f.q[f.head].ctr {
+		if to != f.at(0).ctr {
 			return
 		}
 		r.drain(f)
@@ -520,24 +532,31 @@ func (r *Resequencer) settle(fi int) {
 
 func (f *reflow) len() int { return len(f.q) - f.head }
 
-// find returns where ctr belongs in the flow's queue, and whether it is
-// already there. Packets mostly arrive in order, so it searches from the
-// end.
+// at is the k-th waiting packet. The pointer is good until the next insert.
+func (f *reflow) at(k int) *heldPkt { return &f.pkts[f.q[f.head+k]] }
+
+// find returns where in q ctr belongs, and whether it is already there.
+// Packets mostly arrive in order, so it looks at the end first.
 func (f *reflow) find(ctr uint64) (int, bool) {
-	i := len(f.q)
-	for i > f.head && f.q[i-1].ctr >= ctr {
-		if f.q[i-1].ctr == ctr {
-			return i - 1, true
-		}
-		i--
+	if n := len(f.q); n == f.head || f.pkts[f.q[n-1]].ctr < ctr {
+		return n, false
 	}
-	return i, false
+	i, dup := slices.BinarySearchFunc(f.q[f.head:], ctr, func(at int32, ctr uint64) int {
+		return cmp.Compare(f.pkts[at].ctr, ctr)
+	})
+	return f.head + i, dup
 }
 
 func (f *reflow) insert(i int, h heldPkt) {
-	f.q = append(f.q, heldPkt{})
-	copy(f.q[i+1:], f.q[i:])
-	f.q[i] = h
+	var at int32
+	if n := len(f.free); n > 0 {
+		at, f.free = f.free[n-1], f.free[:n-1]
+		f.pkts[at] = h
+	} else {
+		at = int32(len(f.pkts))
+		f.pkts = append(f.pkts, h)
+	}
+	f.q = slices.Insert(f.q, i, at)
 }
 
 // release hands on a held packet, if it wasn't handed on already.
@@ -551,8 +570,8 @@ func (r *Resequencer) release(h heldPkt) {
 // drain hands on the packets that are now in order.
 func (r *Resequencer) drain(f *reflow) {
 	k := 0
-	for f.head+k < len(f.q) && f.q[f.head+k].ctr == f.next {
-		r.release(f.q[f.head+k])
+	for k < f.len() && f.at(k).ctr == f.next {
+		r.release(*f.at(k))
 		f.next++
 		k++
 	}
@@ -563,7 +582,7 @@ func (r *Resequencer) drain(f *reflow) {
 // hands on the packets up to and including it.
 func (r *Resequencer) skipTo(f *reflow, n int) {
 	for k := 0; k <= n; k++ {
-		h := f.q[f.head+k]
+		h := *f.at(k)
 		r.stats.Skipped += h.ctr - f.next
 		r.release(h)
 		f.next = h.ctr + 1
@@ -582,18 +601,19 @@ func (r *Resequencer) dropFront(f *reflow, k int) {
 	if k == 0 {
 		return
 	}
-	for _, h := range f.q[f.head : f.head+k] {
-		r.heldSz -= len(h.buf)
+	for _, at := range f.q[f.head : f.head+k] {
+		r.heldSz -= len(f.pkts[at].buf)
+		f.pkts[at] = heldPkt{}
+		f.free = append(f.free, at)
 	}
-	clear(f.q[f.head : f.head+k])
 	f.head += k
 	r.held -= k
 	switch {
 	case f.head == len(f.q):
 		f.q, f.head = f.q[:0], 0
+		f.pkts, f.free = f.pkts[:0], f.free[:0]
 	case f.head >= 256 && f.head >= len(f.q)/2:
 		n := copy(f.q, f.q[f.head:])
-		clear(f.q[n:])
 		f.q, f.head = f.q[:n], 0
 	}
 }
@@ -623,7 +643,7 @@ func (r *Resequencer) regap(f *reflow, timer bool) {
 	if f.waiting && f.gapNext == f.next {
 		return
 	}
-	h := f.q[f.head]
+	h := f.at(0)
 	f.waiting, f.checked = true, false
 	f.gapNext, f.gapAt, f.gapSoon = f.next, h.at, h.soon
 	if timer {
@@ -675,8 +695,8 @@ func (r *Resequencer) expire() {
 		}
 		for f.len() > 0 {
 			last := -1
-			for k, h := range f.q[f.head:] {
-				if !h.due.After(now) {
+			for k, at := range f.q[f.head:] {
+				if !f.pkts[at].due.After(now) {
 					last = k
 				}
 			}
@@ -697,14 +717,19 @@ func (r *Resequencer) expire() {
 			}
 			break
 		}
-		for _, h := range f.q[f.head:] {
-			sooner(h.due)
+		for _, at := range f.q[f.head:] {
+			sooner(f.pkts[at].due)
 		}
 		if f.len() > 0 && f.waiting && !f.checked {
 			sooner(f.gapSoon)
 		}
 	}
+	// expire looks at every waiting packet, and a sender can have them fall
+	// due one right after another, so it is not run back to back.
 	if !next.IsZero() {
+		if soonest := now.Add(expireGap); next.Before(soonest) {
+			next = soonest
+		}
 		r.schedule(next)
 	}
 }

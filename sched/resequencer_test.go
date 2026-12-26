@@ -803,3 +803,45 @@ func TestResequencerWaitsOnlyBrieflyForALaneWithoutATransfer(t *testing.T) {
 		})
 	}
 }
+
+// A lane can send counters in any order. Backwards, or filling in from the middle, they still
+// come out in order, and the places of delivered packets are used again.
+func TestResequencerSortsCountersSentOutOfOrder(t *testing.T) {
+	const n = 2000
+	orders := map[string]func(i int) uint64{
+		"backwards": func(i int) uint64 { return uint64(n - i) },
+		"shuffled":  func(i int) uint64 { return uint64(i*7919%n) + 1 },
+	}
+	for name, ctrAt := range orders {
+		var s sink
+		r := NewResequencer(s.deliver)
+		src, _ := r.Source(), r.Source() // the second has shown nothing, so gaps wait
+		for round := range 3 {
+			base := uint64(round * n)
+			if round == 0 {
+				src.Push(wgData(7, 0, big), time.Second)
+			}
+			// All but counter base+1, which everything else then waits for.
+			for i := range n {
+				if c := base + ctrAt(i); c != base+1 {
+					src.Push(wgData(7, c, big), time.Second)
+					src.Push(wgData(7, c, big), time.Second) // a duplicate
+				}
+			}
+			src.Push(wgData(7, base+1, big), time.Second)
+		}
+		got := s.list()
+		if len(got) != 3*n+1 {
+			t.Fatalf("%s: delivered %d packets, want %d", name, len(got), 3*n+1)
+		}
+		for i, c := range got {
+			if c != uint64(i) {
+				t.Fatalf("%s: packet %d has counter %d", name, i, c)
+			}
+		}
+		if held, size := r.heldForTest(); held != 0 || size != 0 {
+			t.Fatalf("%s: %d packets, %d bytes still held", name, held, size)
+		}
+		r.Close()
+	}
+}
