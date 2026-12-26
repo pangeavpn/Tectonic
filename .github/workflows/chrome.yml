@@ -1,0 +1,34 @@
+name: Chrome's ClientHello
+
+# Chrome's list of trust anchors changes with its root store, and a lane that sends an old list
+# stands out more than one that sends none. When this fails, run cmd/wirecheck against the current
+# Chrome (README.md), bring lane.chromeSpec up to date and release the clients.
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wirecheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.26'
+          cache-dependency-path: go.sum
+
+      # The runner's own Chrome can be weeks old.
+      - name: Install the current Chrome
+        run: |
+          curl -fsSL -o /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+          sudo apt-get update -q
+          sudo apt-get install -y -q /tmp/chrome.deb
+          google-chrome --version
+
+      - name: Compare a lane with it
+        run: go run ./cmd/wirecheck -browser "$(command -v google-chrome)"
