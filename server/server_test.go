@@ -260,6 +260,39 @@ func TestLoginForwardsToWireGuard(t *testing.T) {
 	}
 }
 
+// A TCP connection that writes at a steady rate ends each write in a packet of a game's size, and as
+// steadily as a game. To send those ahead of the rest of their own write is a loss to it, so outside
+// gaming mode they keep their turn (design §7).
+func TestSteadyWritesKeepTheirOrder(t *testing.T) {
+	ts := newTestServer(t, nil)
+	ts.wg.mu.Lock()
+	ts.wg.quiet = true
+	ts.wg.mu.Unlock()
+	c := dial(t, ts.dialCfg(t))
+	c.welcome(t)
+	c.l.Send([]byte("hello"))
+	var client *net.UDPAddr
+	for deadline := time.Now().Add(5 * time.Second); client == nil; time.Sleep(time.Millisecond) {
+		if srcs := ts.wg.sources(); len(srcs) > 0 {
+			client, _ = net.ResolveUDPAddr("udp", srcs[0])
+		} else if time.Now().After(deadline) {
+			t.Fatal("WireGuard heard nothing")
+		}
+	}
+	sizes := []int{1400, 1400, 1400, 1400, 400}
+	for frame := range 60 { // two seconds, where one is enough to look steady
+		for _, n := range sizes {
+			ts.wg.conn.WriteToUDP(make([]byte, n), client)
+		}
+		for i, n := range sizes {
+			if got := len(c.recv(t)); got != n {
+				t.Fatalf("frame %d: packet %d of %d bytes, want %d", frame, i, got, n)
+			}
+		}
+		time.Sleep(time.Second / 30)
+	}
+}
+
 func TestLanesJoinOneSession(t *testing.T) {
 	ts := newTestServer(t, nil)
 	cfg := ts.dialCfg(t)
