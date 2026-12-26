@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	mrand "math/rand/v2"
 	"net"
+	"slices"
 	"syscall"
 	"time"
 
@@ -112,6 +114,9 @@ type DialConfig struct {
 	// ECHConfigList, for a CDN lane, encrypts ServerName inside a ClientHello that names the
 	// configuration's public name.
 	ECHConfigList []byte
+	// NoTrustAnchors leaves Chrome's list of trust anchors out of the ClientHello (see
+	// chromeTrustAnchors).
+	NoTrustAnchors bool
 	// UserAgent overrides the CDN carrier's User-Agent.
 	UserAgent string
 
@@ -359,7 +364,7 @@ func handshake(ctx context.Context, raw net.Conn, cfg DialConfig) (*utls.UConn, 
 		}
 	}
 
-	spec, err := chromeSpec(h2)
+	spec, err := chromeSpec(h2, !cfg.NoTrustAnchors)
 	if err != nil {
 		return nil, err
 	}
@@ -390,18 +395,23 @@ func handshake(ctx context.Context, raw net.Conn, cfg DialConfig) (*utls.UConn, 
 // when there is no ticket to resume, as Chrome does. With h2 false it offers
 // only HTTP/1.1, as Chrome does on a WebSocket connection.
 //
-// uTLS's Chrome 133 is a few releases behind the browser in one respect: its
-// signature_algorithms list. Chrome now opens that list with a GREASE value
-// and the three ML-DSA schemes (see chromeSigAlgs), which sets it apart from
-// every uTLS-based client by JA4 alone.
-func chromeSpec(h2 bool) (*utls.ClientHelloSpec, error) {
+// uTLS's Chrome 133 is behind the browser in two respects, either of which
+// sets it apart from Chrome by JA4 alone. Chrome now opens its
+// signature_algorithms list with a GREASE value and the three ML-DSA schemes
+// (see chromeSigAlgs), and lists the trust anchors it knows
+// (chromeTrustAnchors). cmd/wirecheck finds the next one: it compares a
+// lane's ClientHello with that of the browser on the machine it runs on.
+func chromeSpec(h2, trustAnchors bool) (*utls.ClientHelloSpec, error) {
 	spec, err := utls.UTLSIdToSpec(utls.HelloChrome_133)
 	if err != nil {
 		return nil, err
 	}
-	exts := spec.Extensions[:0]
+	exts := make([]utls.TLSExtension, 0, len(spec.Extensions)+2)
+	var greased []int // where the GREASE extensions are, which open and close Chrome's list
 	for _, ext := range spec.Extensions {
 		switch e := ext.(type) {
+		case *utls.UtlsGREASEExtension:
+			greased = append(greased, len(exts))
 		case *utls.SignatureAlgorithmsExtension:
 			e.SupportedSignatureAlgorithms = chromeSigAlgs()
 		case *utls.ALPNExtension:
@@ -415,8 +425,40 @@ func chromeSpec(h2 bool) (*utls.ClientHelloSpec, error) {
 		}
 		exts = append(exts, ext)
 	}
+	if trustAnchors && len(greased) == 2 {
+		// Chrome shuffles the extensions between the two. uTLS has shuffled the ones it knows, so this
+		// one goes in at any place among them.
+		at := greased[0] + 1 + mrand.IntN(greased[1]-greased[0])
+		exts = slices.Insert(exts, at, utls.TLSExtension(&utls.GenericExtension{Id: extTrustAnchors, Data: chromeTrustAnchors()}))
+	}
 	spec.Extensions = append(exts, &utls.UtlsPreSharedKeyExtension{})
 	return &spec, nil
+}
+
+// extTrustAnchors is trust_anchors (draft-ietf-tls-trust-anchor-ids), which uTLS does not know.
+const extTrustAnchors = 0xca34
+
+// chromeTrustAnchors is the body of Chrome's trust_anchors extension: the IDs of the roots in its own
+// store that have one, each an object identifier under 1.3.6.1.4.1 after a byte of length. This is what
+// Chrome 159 sends on Windows for a page and for a WebSocket alike. The list follows Chrome's root
+// store, so it goes out of date with it; cmd/wirecheck says when, and what the new one is.
+//
+// The list is Chrome's, not that of the roots this device trusts. A server may pick its certificate by
+// it: the node does not, but a CDN's edge can, so a CDN lane whose certificate fails is dialed again
+// without the list, much as Chrome tries again with a list the server can serve.
+func chromeTrustAnchors() []byte {
+	var ids []byte
+	add := func(authority string, roots ...string) {
+		for _, root := range roots {
+			id := authority + root
+			ids = append(ids, byte(len(id)))
+			ids = append(ids, id...)
+		}
+	}
+	add("\x82\xdf\x13\x02", "\x01", "\x06", "\x0d", "\x0e", "\x0f", "\x12", "\x13", "\x14")
+	add("\x83\x9a\x64\x8c\x9b\x2d\x01", "\x07", "\x08", "\x09", "\x0a", "\x0b", "\x0c", "\x0d", "\x12", "\x13")
+	add("\xd6\x79\x09", "\x01", "\x04", "\x05", "\x06", "\x07", "\x08", "\x0a", "\x0b", "\x0c", "\x0d", "\x0f")
+	return append(binary.BigEndian.AppendUint16(nil, uint16(len(ids))), ids...)
 }
 
 // ML-DSA signature schemes (draft-ietf-tls-mldsa). Chrome offers them; a

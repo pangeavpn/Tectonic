@@ -9,7 +9,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -114,5 +116,66 @@ func TestCDNLanesHideTheirHostWithECH(t *testing.T) {
 		case ech && !named:
 			t.Fatal("with ECH the ClientHello did not name the CDN's public name")
 		}
+	}
+}
+
+// A lane lists the trust anchors Chrome does, and a CDN's edge may answer with a certificate from one
+// this device does not have. The lane then asks again without the list, and gets one it can check. The
+// next lanes resume its session, list and all; if the edge resumes none, they stop listing instead of
+// failing first each time.
+func TestCDNLaneWhoseEdgePicksByTrustAnchors(t *testing.T) {
+	const trustAnchors, lanes = 0xca34, 4
+	for _, tc := range []struct {
+		name          string
+		resumes       bool
+		listed, plain int32
+	}{{"resumes", true, lanes, 1}, {"does not resume", false, 2, lanes}} {
+		t.Run(tc.name, func(t *testing.T) {
+			edgeSecret := []byte("edge")
+			n := startNode(t, "127.0.0.1:9", func(c *server.Config) {
+				c.CDN = &server.CDNConfig{Path: "/static/socket", Verify: server.EdgeHeader("Edge-Signature", edgeSecret, nil)}
+			})
+			var listed, plain atomic.Int32
+			good, bad := certs().own, certs().def // bad is from a root the device lacks
+			p := n.profile(t)
+			p.CDN = &tectonic.CDNRoute{Host: "edge.cdn.test", Path: "/static/socket", Edge: edge(t, n.addr, edgeSecret, func(c *tls.Config) {
+				c.SessionTicketsDisabled = !tc.resumes
+				c.GetConfigForClient = func(h *tls.ClientHelloInfo) (*tls.Config, error) {
+					if slices.Contains(h.Extensions, trustAnchors) {
+						listed.Add(1)
+					} else {
+						plain.Add(1)
+					}
+					return nil, nil
+				}
+				c.GetCertificate = func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
+					if slices.Contains(h.Extensions, trustAnchors) {
+						return &bad, nil
+					}
+					return &good, nil
+				}
+			})}
+			c, err := tectonic.Dial(context.Background(), tectonic.Config{
+				Profile: p, RootCAs: certs().roots, SNIMode: tectonic.SNIOwn, Lanes: lanes,
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					if addr == n.addr {
+						return nil, errors.New("connection timed out") // the node's address is null-routed
+					}
+					return (&net.Dialer{}).DialContext(ctx, network, addr)
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			for deadline := time.Now().Add(20 * time.Second); c.Stats().Lanes < lanes; time.Sleep(5 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatalf("%d lanes up after %d ClientHellos with trust anchors and %d without", c.Stats().Lanes, listed.Load(), plain.Load())
+				}
+			}
+			if listed.Load() != tc.listed || plain.Load() != tc.plain {
+				t.Fatalf("%d ClientHellos with trust anchors and %d without, want %d and %d", listed.Load(), plain.Load(), tc.listed, tc.plain)
+			}
+		})
 	}
 }

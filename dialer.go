@@ -144,6 +144,7 @@ type dialer struct {
 	directFails   int
 	cdnFails      int
 	onCDN         bool
+	unlistedOK    int // CDN lanes whose certificate was good only without Chrome's trust anchors
 	lastDirectTry time.Time
 	modeFails     int
 	// ownBlocked and quiet are, per network, until when the cover domain
@@ -444,6 +445,7 @@ func (d *dialer) dial(ctx context.Context, req sched.DialRequest) (sched.PoolLan
 	network, cellular := d.network, d.cellular
 	useCDN, waiting := d.carrierLocked(network)
 	quietUntil := d.quiet[network]
+	unlisted := d.unlistedOK >= 2
 	if !useCDN && !waiting {
 		d.lastDirectTry = time.Now()
 	}
@@ -463,12 +465,25 @@ func (d *dialer) dial(ctx context.Context, req sched.DialRequest) (sched.PoolLan
 		cfg.ServerName = cdn.Host
 		cfg.Path = cdn.Path
 		cfg.ECHConfigList = cdn.ECH
+		cfg.NoTrustAnchors = unlisted
 		l, err := lane.Dial(ctx, cfg)
 		var rejected *utls.ECHRejectionError
 		if errors.As(err, &rejected) && len(rejected.RetryConfigList) > 0 {
 			// The CDN has moved to another key, and says which: once, as a browser does.
 			cfg.ECHConfigList = rejected.RetryConfigList
 			l, err = lane.Dial(ctx, cfg)
+		}
+		if errors.Is(err, lane.ErrCertificate) && !unlisted {
+			// The edge may have picked a certificate for the roots Chrome says it has, which this
+			// device need not have: once more, without saying so. The lanes after that resume its TLS
+			// session, which needs no certificate, so they can say so again. Where the edge does not
+			// resume, each would fail first: from the second on, none says so.
+			cfg.NoTrustAnchors = true
+			if l, err = lane.Dial(ctx, cfg); err == nil {
+				d.mu.Lock()
+				d.unlistedOK++
+				d.mu.Unlock()
+			}
 		}
 		if err == nil || !abandoned(ctx) {
 			d.watch(l, err, lane.CDN, Choice{}, network)

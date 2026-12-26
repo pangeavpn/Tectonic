@@ -98,7 +98,7 @@ func TestHelloOffersChromesSignatureAlgorithms(t *testing.T) {
 
 func TestWebSocketHelloOffersTheSameSignatureAlgorithms(t *testing.T) {
 	for _, h2 := range []bool{true, false} {
-		spec, err := chromeSpec(h2)
+		spec, err := chromeSpec(h2, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -111,5 +111,34 @@ func TestWebSocketHelloOffersTheSameSignatureAlgorithms(t *testing.T) {
 		if !found {
 			t.Fatalf("h2 %v: ClientHello lacks Chrome's signature_algorithms", h2)
 		}
+	}
+}
+
+// Chrome's trust_anchors goes among the extensions it shuffles, between the two GREASE ones that open
+// and close them, and never in the same place every time.
+func TestHelloListsChromesTrustAnchorsInAnyPlace(t *testing.T) {
+	places := map[int]bool{}
+	for range 64 {
+		spec, err := chromeSpec(true, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		last := len(spec.Extensions) - 2 // pre_shared_key comes after the closing GREASE
+		for _, i := range []int{0, last} {
+			if _, ok := spec.Extensions[i].(*utls.UtlsGREASEExtension); !ok {
+				t.Fatalf("extension %d is %T, want GREASE", i, spec.Extensions[i])
+			}
+		}
+		at := slices.IndexFunc(spec.Extensions, func(e utls.TLSExtension) bool {
+			g, ok := e.(*utls.GenericExtension)
+			return ok && g.Id == extTrustAnchors
+		})
+		if at <= 0 || at >= last {
+			t.Fatalf("trust_anchors is extension %d of %d", at, len(spec.Extensions))
+		}
+		places[at] = true
+	}
+	if len(places) < 5 {
+		t.Fatalf("trust_anchors was only ever at %v", places)
 	}
 }

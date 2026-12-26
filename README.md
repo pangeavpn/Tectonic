@@ -142,6 +142,15 @@ go test ./...          # unit, fuzz-seed and end-to-end tests
 cd bench && go run .   # simulated-link benchmarks (see bench/README.md)
 ```
 
+Before a release, check that lanes still send the ClientHello the current
+Chrome sends. It starts the Chrome you name, headless, and fails on any
+difference; the fix goes in `lane.chromeSpec`, and `-save
+cmd/wirecheck/testdata/chrome.json` updates what the tests compare with:
+
+```sh
+go run ./cmd/wirecheck -browser /opt/google/chrome/chrome
+```
+
 ## Developing alongside the daemon
 
 Until the API settles, edit both repos together with a Go workspace rather

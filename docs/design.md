@@ -382,7 +382,7 @@ The client switches carriers within the same session, and direct and CDN lanes c
 
 | Attack | Tectonic's answer | What's left |
 |---|---|---|
-| Passive DPI on the handshake | Chrome's ClientHello via uTLS, brought up to date where uTLS lags: the `signature_algorithms` list opens with its own GREASE value and the three ML-DSA schemes, as Chrome's has since uTLS's last Chrome profile (133). Checked field by field against Brave 1.99 on Chromium 157. In Own mode, SNI, IP and certificate all agree. | uTLS has to keep up with Chrome releases, and so does `chromeSpec` |
+| Passive DPI on the handshake | Chrome's ClientHello via uTLS, brought up to date where uTLS lags: the `signature_algorithms` list opens with its own GREASE value and the three ML-DSA schemes, and `trust_anchors` lists the roots Chrome's own store has, as Chrome's has since uTLS's last Chrome profile (133). `cmd/wirecheck` compares it field by field with the browser on the machine it runs on: the same as Chrome 159's on Windows, for a page and for a WebSocket. In Own mode, SNI, IP and certificate all agree. | uTLS has to keep up with Chrome releases, and so does `chromeSpec`: the list of trust anchors follows Chrome's root store, and an old one is a sharper tell than none. `cmd/wirecheck` has to be run against the current Chrome before each release. Chrome on macOS and Android has not been compared |
 | Active probing | Every connection is the cover website's web server until a valid login takes it, so a probe gets what a Go web server gives anyone: `SETTINGS` first on HTTP/2, the site, the same timeouts and the same close, and anything it downloads in records sized as Go sizes them, small at first and growing a segment at a time | The cover site has to look real and maintained. The node must be built with Go 1.27 or newer for an exact match. What a probe sees is a Go web server, which is itself a recognisable kind |
 | Replaying a captured login | The login is bound to its TLS session's exporter, and checked against a timestamp window. A CDN lane's is bound to its WebSocket key, which the node accepts once | None known |
 | Exhausting a node | Sessions are capped per credential and in all; a session's socket is opened only once its login is accepted | A credential holder can still open and close sessions as fast as the handshakes allow |
@@ -444,6 +444,7 @@ This repository holds the protocol, and the PangeaVPN daemon imports it.
 | `server/` | The server: TLS listener, login check, cover-site fallback, session table, UDP forwarding to WireGuard |
 | `client.go` | A small public API that dials a profile and returns a datagram connection for WireGuard |
 | `cmd/tectonic-server/` | The node binary |
+| `cmd/wirecheck/` | Compares a lane's ClientHello with the installed Chrome's, before a release |
 | `bench/` | Simulated-link benchmarks |
 
 In [pangeavpn-app](https://github.com/pangeavpn/pangeavpn-app), the integration is a thin `daemon/internal/tectonic` adapter that implements the daemon's transport interfaces. That repo also gets a `TectonicProfile` in the daemon state, a `tectonic` entry in the transport cascade, and a Tectonic option in the desktop, iOS and Android apps.
