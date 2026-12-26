@@ -925,14 +925,12 @@ func (d *dialer) race(ctx context.Context, network string, addrs []string) (net.
 
 // connect opens the TCP connection for tryModes, which needs to know when
 // it is up. It does what lane.Dial does when left to open the connection
-// itself, apart from setting TCP_NOTSENT_LOWAT before connecting; the lane
-// sets that again when it takes the connection over.
+// itself.
 func (d *dialer) connect(ctx context.Context, network, addr string) (net.Conn, error) {
 	if d.cfg.DialContext != nil {
 		return d.cfg.DialContext(ctx, network, addr)
 	}
-	nd := net.Dialer{Control: d.cfg.Control}
-	return nd.DialContext(ctx, network, addr)
+	return lane.Dialer(d.cfg.Control).DialContext(ctx, network, addr)
 }
 
 // tryModes opens a lane on a network the client hasn't seen and finds out

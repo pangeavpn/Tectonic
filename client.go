@@ -220,7 +220,9 @@ type Config struct {
 	// to protect it from the VPN's own routing on mobile.
 	Control func(network, address string, c syscall.RawConn) error
 	// DialContext replaces the TCP dialer entirely (tests, benchmarks,
-	// custom routing). Control is not used when it is set.
+	// custom routing). Control is not used when it is set. One that opens
+	// real connections should start from lane.Dialer, whose keep-alive is
+	// Chrome's.
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 	// RootCAs verifies certificates checked by name (Own mode, the CDN).
 	// Nil means the system roots.

@@ -10,6 +10,7 @@ import (
 	"io"
 	mrand "math/rand/v2"
 	"net"
+	"runtime"
 	"slices"
 	"syscall"
 	"time"
@@ -103,8 +104,7 @@ type DialConfig struct {
 	// SessionCache lets later lanes resume TLS like a returning browser.
 	// Share one cache across a client's lanes.
 	SessionCache utls.ClientSessionCache
-	// DialContext opens the TCP connection. Nil means a net.Dialer that
-	// runs Control.
+	// DialContext opens the TCP connection. Nil means Dialer(Control).
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 	// Control runs on the socket before it connects, for example to protect
 	// it from a mobile VPN's own routing. Ignored when DialContext is set.
@@ -298,16 +298,37 @@ func dialTCP(ctx context.Context, cfg DialConfig) (net.Conn, error) {
 	if cfg.DialContext != nil {
 		return cfg.DialContext(ctx, "tcp", cfg.Addr)
 	}
-	d := net.Dialer{Control: func(network, address string, c syscall.RawConn) error {
-		if cfg.Control != nil {
-			if err := cfg.Control(network, address, c); err != nil {
+	return Dialer(cfg.Control).DialContext(ctx, "tcp", cfg.Addr)
+}
+
+// Dialer opens the TCP connection under a lane, running control, if there is one, on the socket before
+// it connects. Whatever opens such a connection for a DialConfig.DialContext should start from it, so
+// that every lane's connection behaves alike.
+func Dialer(control func(network, address string, c syscall.RawConn) error) *net.Dialer {
+	d := &net.Dialer{Control: func(network, address string, c syscall.RawConn) error {
+		if control != nil {
+			if err := control(network, address, c); err != nil {
 				return err
 			}
 		}
 		setNotSentLowat(c, notSentLowat) // New checks it took
 		return nil
 	}}
-	return d.DialContext(ctx, "tcp", cfg.Addr)
+	d.KeepAlive, d.KeepAliveConfig = chromeKeepAlive(runtime.GOOS)
+	return d
+}
+
+// chromeKeepAlive is the TCP keep-alive Chrome gives its connections (kTCPKeepAliveSeconds in
+// Chromium's net/socket): a probe after 45 s of silence and every 45 s from there, and none at all on
+// Android and iOS. Go's own starts at 15 s, so a lane quiet between WireGuard's 25 s keepalives sent a
+// bare probe in every gap, which Chrome never would, and on a phone each woke the radio. Nothing
+// depends on it: a lane finds out by its PINGs that its path has died.
+func chromeKeepAlive(goos string) (time.Duration, net.KeepAliveConfig) {
+	if goos == "android" || goos == "ios" {
+		return -1, net.KeepAliveConfig{}
+	}
+	const every = 45 * time.Second
+	return 0, net.KeepAliveConfig{Enable: true, Idle: every, Interval: every, Count: -1} // the system's count
 }
 
 func handshake(ctx context.Context, raw net.Conn, cfg DialConfig) (*utls.UConn, error) {
