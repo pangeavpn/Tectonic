@@ -760,3 +760,46 @@ func TestResequencerGivesALaneThatWasDeliveringTimeToRecover(t *testing.T) {
 		t.Fatalf("stats %+v", st)
 	}
 }
+
+// A lost segment on a lane that carries a game or a call holds up what the other lane brings only
+// briefly, since nothing there takes the gap for a loss and slows down. A transfer beside the game
+// does, so with one the wait is the long one.
+func TestResequencerWaitsOnlyBrieflyForALaneWithoutATransfer(t *testing.T) {
+	const rtt = 10 * time.Millisecond
+	for _, tc := range []struct {
+		name  string
+		size  int
+		brief bool
+	}{{"game", lightMax, true}, {"game beside a transfer", lightMax + 1, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var s sink
+			r := NewResequencer(s.deliver)
+			defer r.Close()
+			a, b := r.Source(), r.Source()
+			a.Push(wgData(7, 0, tc.size), rtt)
+			a.Push(wgData(7, 1, 400), rtt)
+			start := time.Now()
+			b.Push(wgData(7, 3, 400), rtt) // 2 is behind a lost segment on lane a
+			if tc.brief {
+				s.waitFor(t, []uint64{0, 1, 3})
+				if waited := time.Since(start); waited < IdleHoldFor(rtt) || waited >= HoldBase {
+					t.Fatalf("waited %v, want about %v", waited, IdleHoldFor(rtt))
+				}
+			} else {
+				time.Sleep(IdleHoldFor(rtt) + 60*time.Millisecond)
+				if got := s.list(); !slices.Equal(got, []uint64{0, 1}) {
+					t.Fatalf("delivered %v: gave up on a transfer's lane that was recovering", got)
+				}
+			}
+			// The one that was missing goes on whenever it comes.
+			a.Push(wgData(7, 2, 400), rtt)
+			want := []uint64{0, 1, 3, 2}
+			if !tc.brief {
+				want = []uint64{0, 1, 2, 3}
+			}
+			if got := s.list(); !slices.Equal(got, want) {
+				t.Fatalf("delivered %v, want %v", got, want)
+			}
+		})
+	}
+}

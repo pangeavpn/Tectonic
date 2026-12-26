@@ -34,6 +34,9 @@ import (
 // already quiet probably holds nothing: it is idle, or new, and the missing
 // packet was on a lane that has since died. It is given only long enough
 // for a packet that was put on it at that moment to arrive (IdleHoldFor).
+// So is a lane that was carrying only small packets: the long wait is there
+// for a transfer inside the tunnel, and a game or a call would rather have
+// the next packet than wait for the last.
 
 const (
 	// HoldBase and HoldMax set how long a packet waits for the ones before
@@ -61,10 +64,15 @@ const (
 	// IdleHoldMin and IdleHoldMax bound the wait for lanes that were
 	// already quiet when a gap appeared: one and a half round trips within
 	// them. A lane counts as quiet if it had delivered nothing in order
-	// for two of its round trips (and at least activeMin) before the gap.
+	// that was over lightMax for two of its round trips (and at least
+	// activeMin) before the gap.
 	IdleHoldMin = 20 * time.Millisecond
 	IdleHoldMax = 150 * time.Millisecond
 	activeMin   = 50 * time.Millisecond
+	// lightMax is the largest packet that is no sign of a transfer: a
+	// WireGuard packet around 560 bytes, as a game or a call sends. A TCP
+	// connection that learns no larger size sends 576, which are 608 here.
+	lightMax = 592
 
 	// maxHeld is the most packets waiting at once. Past it the oldest gap
 	// is given up on early.
@@ -150,8 +158,8 @@ type Source struct {
 	// past[i] is how far this lane has got in flow i: it will deliver no
 	// held-back packet with a counter below past[i].next.
 	past [maxFlows]horizon
-	// last is when the lane last delivered a packet that keeps its order,
-	// and rtt its round trip then.
+	// last is when the lane last delivered a packet of a transfer, one of
+	// over lightMax that keeps its order, and rtt its round trip then.
 	last time.Time
 	rtt  time.Duration
 }
@@ -249,7 +257,9 @@ func (s *Source) Push(pkt []byte, rtt time.Duration) {
 		if h := &s.past[fi]; !h.ok || ctr >= h.next {
 			h.next, h.ok = ctr+1, true
 		}
-		s.last, s.rtt = now, rtt
+		if len(pkt) > lightMax {
+			s.last, s.rtt = now, rtt
+		}
 	}
 	switch {
 	case ctr < f.next:
@@ -623,8 +633,10 @@ func (r *Resequencer) regap(f *reflow, timer bool) {
 
 // quiet reports whether every lane that could still deliver what flow fi
 // is waiting for was already quiet when the wait began: it had delivered
-// nothing in order for a while. Such a lane is idle, not recovering, and
-// what is missing was most likely on a lane that has gone.
+// nothing in order for a while, or nothing larger than a game's packets.
+// Such a lane is idle, not recovering, and what is missing was most likely
+// on a lane that has gone. Or it is recovering, and has no transfer to
+// spare the gap.
 func (r *Resequencer) quiet(fi int) bool {
 	f := &r.flows[fi]
 	for _, s := range r.sources {
