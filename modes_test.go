@@ -20,6 +20,7 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -83,6 +84,7 @@ var modeTestCerts = sync.OnceValue(func() modeCerts {
 // socket, so the sources tell the sessions apart.
 type wgStub struct {
 	conn *net.UDPConn
+	mute atomic.Bool // it answers nothing
 	mu   sync.Mutex
 	got  []wgDatagram
 }
@@ -110,10 +112,23 @@ func newWGStub(t *testing.T) *wgStub {
 			w.mu.Lock()
 			w.got = append(w.got, wgDatagram{from.String(), bytes.Clone(buf[:n])})
 			w.mu.Unlock()
-			conn.WriteToUDP(buf[:n], from)
+			if !w.mute.Load() {
+				conn.WriteToUDP(buf[:n], from)
+			}
 		}
 	}()
 	return w
+}
+
+// bytes is how much has arrived in all.
+func (w *wgStub) bytes() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n := 0
+	for _, d := range w.got {
+		n += len(d.data)
+	}
+	return n
 }
 
 // copies returns the sockets that delivered pkt, one entry per copy.

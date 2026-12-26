@@ -72,6 +72,9 @@ const (
 	// its path has most likely died, so the scheduler avoids it and the pool opens a lane in its place.
 	suspectMin  = time.Second
 	suspectRTTs = 4
+	// stalledFor is how much longer a suspect lane must hear nothing at all before it counts as stalled
+	// (see Stalled): long enough for TCP to have sent a lost segment again.
+	stalledFor = 2 * time.Second
 	// pongLen is the size of a PONG frame.
 	pongLen = wire.HeaderLen + wire.PingLen
 	// maxCtrl is how many bytes of control frames may wait to be written.
@@ -368,6 +371,10 @@ type Lane struct {
 	welcomed chan struct{}
 	welcome  wire.Welcome
 
+	stalledC    chan struct{} // closed once the lane has stalled (see Stalled)
+	stalledPing atomic.Int64  // unix ns the PING went whose silence closed it, or 0
+	meter       *meter        // what a client lane's connection has carried; nil on a server's
+
 	// ack is the size of the record that ends a client lane's opening, or
 	// 0 if it has none: the one Chrome acknowledges the server's SETTINGS
 	// with. The reader sets ackDue when the server's first bytes arrive,
@@ -506,6 +513,7 @@ func New(conn net.Conn, r io.Reader, opts Options) *Lane {
 		monitorWake: make(chan struct{}, 1),
 		done:        make(chan struct{}),
 		welcomed:    make(chan struct{}),
+		stalledC:    make(chan struct{}),
 
 		pingInterval: cmp.Or(opts.PingInterval, DefaultPingInterval),
 		pingTimeout:  cmp.Or(opts.PingTimeout, DefaultPingTimeout),
@@ -856,11 +864,14 @@ func (l *Lane) overdue(now time.Time) time.Duration {
 	if at == 0 {
 		return 0
 	}
-	if age := time.Duration(now.UnixNano() - at); age > max(suspectMin, suspectRTTs*l.RTT()) {
+	if age := time.Duration(now.UnixNano() - at); age > l.suspectAfter() {
 		return age
 	}
 	return 0
 }
+
+// suspectAfter is how long a PING may go unanswered before its lane is suspect.
+func (l *Lane) suspectAfter() time.Duration { return max(suspectMin, suspectRTTs*l.RTT()) }
 
 // notePings keeps pingOldest in step with pings. Called with pingMu held.
 func (l *Lane) notePings() {
@@ -2136,6 +2147,7 @@ func (l *Lane) updateRate(sample float64, appLimited bool) {
 func (l *Lane) monitor() {
 	t := time.NewTicker(monitorInterval)
 	defer t.Stop()
+	stalled := false
 	for {
 		select {
 		case <-l.done:
@@ -2153,6 +2165,12 @@ func (l *Lane) monitor() {
 		if out && now.Sub(at) > l.pingTimeout {
 			l.finish(ErrPingTimeout)
 			return
+		}
+		if out && !stalled && l.meter != nil && now.Sub(at) > l.suspectAfter()+stalledFor &&
+			now.Sub(l.meter.lastHeard()) > stalledFor {
+			stalled = true
+			l.stalledPing.Store(at.UnixNano())
+			close(l.stalledC)
 		}
 		last := max(l.lastSend.Load(), l.lastRecv.Load())
 		if !out && now.UnixNano()-last > int64(activeWindow) && l.Queued() == 0 {

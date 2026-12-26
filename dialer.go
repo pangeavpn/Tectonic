@@ -162,6 +162,12 @@ type dialer struct {
 	// on it did not log in, and addrFails how many have failed in a row.
 	addrBad   map[string]time.Time
 	addrFails map[string]int
+	// lanes are the direct lanes that have logged in, up or lately ended, and cut is until when a mode
+	// whose lanes are frozen after their login is not used, by cutVerdict and network (see cut.go).
+	// uncut is until when no more modes are taken for cut there (see backToCutLocked).
+	lanes []*followed
+	cut   map[string]map[string]time.Time
+	uncut map[string]time.Time
 }
 
 func newDialer(cfg Config) (*dialer, error) {
@@ -200,6 +206,8 @@ func newDialer(cfg Config) (*dialer, error) {
 		quiet:       map[string]time.Time{},
 		intercepted: map[string]time.Time{},
 		learned:     map[string]bool{},
+		cut:         map[string]map[string]time.Time{},
+		uncut:       map[string]time.Time{},
 		network:     cfg.Network,
 		cellular:    cfg.Cellular,
 	}
@@ -308,14 +316,24 @@ func (d *dialer) candidates() []Choice {
 }
 
 // candidatesOn are the modes to try on network: candidates, less Own while
-// the cover domain is blocked there, unless it is all there is.
+// the cover domain is blocked there, unless it is all there is, and less
+// those whose lanes are cut there, unless all are.
 func (d *dialer) candidatesOn(network string) []Choice {
-	cands := d.candidates()
 	d.mu.Lock()
+	defer d.mu.Unlock()
+	cands := d.unblockedLocked(network)
+	if uncut := d.uncutLocked(cands, network); len(uncut) > 0 {
+		return uncut
+	}
+	return cands
+}
+
+// unblockedLocked is candidates less Own while the cover domain is blocked
+// on network, unless it is all there is. d.mu must be held.
+func (d *dialer) unblockedLocked(network string) []Choice {
+	cands := d.candidates()
 	d.learnLocked(network)
-	blocked := time.Now().Before(d.ownBlocked[network])
-	d.mu.Unlock()
-	if blocked && len(cands) > 1 && cands[0].Mode == SNIOwn {
+	if time.Now().Before(d.ownBlocked[network]) && len(cands) > 1 && cands[0].Mode == SNIOwn {
 		return cands[1:]
 	}
 	return cands
@@ -375,13 +393,20 @@ func (d *dialer) state() (string, Choice) {
 func (d *dialer) carrierLocked(network string) (useCDN, waiting bool) {
 	d.learnLocked(network)
 	now := time.Now()
-	cdnOK := d.cfg.Profile.CDN != nil && !now.Before(d.intercepted[network])
+	cdnOK := d.cdnOnOfferLocked(network)
 	useCDN = cdnOK && d.onCDN && now.Sub(d.lastDirectTry) < directRetry
 	waiting = now.Before(d.quiet[network])
-	if waiting && cdnOK {
+	if cdnOK && (waiting || len(d.uncutLocked(d.unblockedLocked(network), network)) == 0) {
+		// Direct lanes are not let through, or freeze whatever they name.
 		useCDN = true
 	}
 	return useCDN, waiting
+}
+
+// cdnOnOfferLocked reports whether lanes may go by the CDN on network. d.mu
+// must be held.
+func (d *dialer) cdnOnOfferLocked(network string) bool {
+	return d.cfg.Profile.CDN != nil && !time.Now().Before(d.intercepted[network])
 }
 
 // choice returns the SNI mode to use on network, and whether it is settled
@@ -403,9 +428,20 @@ func (d *dialer) choice(network string) (Choice, bool) {
 		if c.Mode == SNIOwn {
 			c.Name = d.cfg.Profile.CoverDomain
 		}
+		// It may have been learned on another node, whose lanes were let through.
+		if !d.usable(c, network) {
+			return Choice{}, false
+		}
 		return c, true
 	}
 	return Choice{}, false
+}
+
+// usable reports whether lanes in mode c are not cut on network, or those in every other mode are too.
+func (d *dialer) usable(c Choice, network string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return !d.isCutLocked(c, network, time.Now()) || len(d.uncutLocked(d.unblockedLocked(network), network)) == 0
 }
 
 // stale reports whether c, a mode weaker than Own, has been settled long
@@ -661,13 +697,12 @@ func (d *dialer) watch(l *lane.Lane, err error, carrier lane.Carrier, c Choice, 
 	go func() {
 		select {
 		case <-l.Welcomed():
-			d.outcome(true, carrier, c, network)
 		case <-l.Done():
-			if _, ok := l.Welcome(); ok {
-				d.outcome(true, carrier, c, network)
-			} else {
-				d.outcome(false, carrier, c, network)
-			}
+		}
+		_, ok := l.Welcome()
+		d.outcome(ok, carrier, c, network)
+		if ok && carrier == lane.Direct {
+			d.follow(l, c, network)
 		}
 	}()
 }
@@ -682,6 +717,7 @@ func (d *dialer) outcome(ok bool, carrier lane.Carrier, c Choice, network string
 		} else if d.cdnFails++; d.cdnFails >= directFailLimit {
 			// The CDN is failing too: try direct again.
 			d.cdnFails, d.directFails, d.onCDN = 0, 0, false
+			d.backToCutLocked(network)
 			d.log.Info("CDN lanes failing; trying direct again")
 		}
 		return
@@ -723,8 +759,7 @@ func (d *dialer) outcome(ok bool, carrier lane.Carrier, c Choice, network string
 		return
 	}
 	d.directFails++
-	if d.cfg.Profile.CDN != nil && d.directFails >= directFailLimit && !d.onCDN &&
-		!time.Now().Before(d.intercepted[network]) {
+	if d.directFails >= directFailLimit && !d.onCDN && d.cdnOnOfferLocked(network) {
 		d.onCDN = true
 		d.log.Info("direct lanes failing; switching to the CDN carrier")
 	}
@@ -776,6 +811,11 @@ func (d *dialer) refused(network string, c Choice, err error) {
 // is on the address, and no direct lane is tried for residualWait. An
 // attempt that never got its ClientHello out says nothing about either:
 // the network may simply be down.
+//
+// A search that left out a mode whose lanes are frozen here (see cut.go)
+// is different: those lanes logged in, so the block is not on the address.
+// Lanes go by the CDN then, if it is on offer, and otherwise in that mode
+// again, at once.
 func (d *dialer) blocked(network string, attempts []*attempt, won *attempt, hello, cut map[*attempt]bool) {
 	n := 0
 	own := false
@@ -798,7 +838,16 @@ func (d *dialer) blocked(network string, attempts []*attempt, won *attempt, hell
 		d.rememberLocked(d.ownBlocked, network, d.ownVerdict(), now.Add(ownBlockedFor))
 		d.log.Info("the cover domain looks blocked here; not trying it for a while", "network", network, "for", ownBlockedFor)
 	}
-	if won == nil && n >= 2 {
+	switch {
+	case won != nil:
+	case len(hello) > 0 && d.anyCutLocked(network):
+		if d.cdnOnOfferLocked(network) {
+			d.onCDN = d.onCDN || network == d.network
+			d.log.Info("the SNI modes that log in here have their lanes frozen; switching to the CDN carrier", "network", network)
+		} else {
+			d.backToCutLocked(network)
+		}
+	case n >= 2:
 		wait := residualWait + time.Duration(d.rng.Int64N(int64(residualWait/5)))
 		d.rememberLocked(d.quiet, network, d.quietVerdict(), now.Add(wait))
 		d.log.Info("the node's address looks blocked here; waiting it out", "network", network, "for", wait.Round(time.Second))
@@ -812,6 +861,13 @@ const verdictIntercepted = "intercepted"
 func (d *dialer) ownVerdict() string   { return "own " + d.cfg.Profile.CoverDomain }
 func (d *dialer) quietVerdict() string { return "quiet " + d.node }
 
+// cutVerdict is a mode's: whether its lanes are frozen depends on the name and on whose address it is.
+func (d *dialer) cutVerdict(c Choice) string {
+	return "cut " + d.node + " " + c.Mode.String() + " " + c.Name
+}
+
+func (d *dialer) uncutVerdict() string { return "uncut " + d.node }
+
 // learnLocked reads what the store knows about network into the dialer's maps, once. d.mu held.
 func (d *dialer) learnLocked(network string) {
 	vs, ok := d.modes.(VerdictStore)
@@ -822,9 +878,18 @@ func (d *dialer) learnLocked(network string) {
 	for _, v := range []struct {
 		m   map[string]time.Time
 		key string
-	}{{d.ownBlocked, d.ownVerdict()}, {d.quiet, d.quietVerdict()}, {d.intercepted, verdictIntercepted}} {
+	}{{d.ownBlocked, d.ownVerdict()}, {d.quiet, d.quietVerdict()}, {d.intercepted, verdictIntercepted}, {d.uncut, d.uncutVerdict()}} {
 		if until := vs.Verdict(network, v.key); until.After(v.m[network]) {
 			v.m[network] = until
+		}
+	}
+	for _, c := range d.candidates() {
+		key := d.cutVerdict(c)
+		if until := vs.Verdict(network, key); !until.IsZero() {
+			if d.cut[key] == nil {
+				d.cut[key] = map[string]time.Time{}
+			}
+			d.cut[key][network] = until
 		}
 	}
 }
@@ -1032,6 +1097,7 @@ func (d *dialer) tryModes(ctx context.Context, req sched.DialRequest, network st
 		}
 		d.log.Info("SNI mode chosen for network", "mode", won.c.Mode, "sni", won.c.Name, "network", network)
 		d.outcome(true, lane.Direct, won.c, network)
+		go d.follow(l, won.c, network)
 		return l, nil
 	}
 

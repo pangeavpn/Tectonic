@@ -168,7 +168,8 @@ func Dial(ctx context.Context, cfg DialConfig) (*Lane, error) {
 	stop := context.AfterFunc(ctx, func() { raw.SetDeadline(time.Unix(1, 0)) })
 	defer stop()
 
-	uconn, err := handshake(ctx, raw, cfg)
+	metered := &meter{Conn: raw}
+	uconn, err := handshake(ctx, metered, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -229,6 +230,7 @@ func Dial(ctx context.Context, cfg DialConfig) (*Lane, error) {
 	opts.Role = Client
 	opts.Raw = raw
 	l := New(conn, from, opts)
+	l.meter = metered
 	if len(cfg.FirstPacket) > 0 {
 		l.dataSent.Add(uint64(len(cfg.FirstPacket)))
 		l.pktsSent.Add(1)
