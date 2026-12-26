@@ -293,6 +293,38 @@ func TestPoolClosesAnIdleLaneAtADrawnMoment(t *testing.T) {
 	}
 }
 
+// A replacement that dies before it has taken over leaves the lane it was for in want of another.
+func TestPoolReplacesALaneWhoseReplacementDied(t *testing.T) {
+	d := newFakeDialer()
+	d.welcome = 1
+	p := newTestPool(t, d, PoolConfig{
+		BaseLanes: 1,
+		Profiles:  idleTimings(t, 50*time.Millisecond, 100*time.Millisecond),
+		Churn:     Churn{Overlap: 500 * time.Millisecond, MaxOverlap: 500 * time.Millisecond},
+	})
+	old := d.next(t)
+	next := func() *fakeLane {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+			p.Send(keepalive())
+			select {
+			case l := <-d.lanes:
+				return l
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+		t.Fatal("no replacement was opened")
+		return nil
+	}
+	next().end(errors.New("reset"))
+	if old.wasRetired() {
+		t.Fatal("the lane closed before its replacement had taken over")
+	}
+	if l := next(); l.req.Reason != "idle" {
+		t.Fatalf("the second replacement was dialed with %+v", l.req)
+	}
+}
+
 // If the replacement can't be dialed, the lane there is stays.
 func TestPoolKeepsAnIdleLaneItCannotReplace(t *testing.T) {
 	d := newFakeDialer()

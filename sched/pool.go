@@ -1111,6 +1111,9 @@ func (p *Pool) laneDone(st *laneState) {
 	if !st.welcomed {
 		p.dialFailed(time.Now(), err, "login", nil)
 	}
+	if st.replacing != nil {
+		st.replacing.replacement = false // it still wants one
+	}
 	for other := range p.lanes {
 		if other.replacing == st {
 			other.replacing = nil // nothing left to replace
