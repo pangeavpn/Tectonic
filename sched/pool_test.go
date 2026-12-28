@@ -28,6 +28,7 @@ type fakeLane struct {
 	welcome     wire.Welcome
 	stats       lane.Stats
 	suspect     atomic.Bool
+	window      atomic.Int64
 
 	welcomed     chan struct{}
 	welcomedOnce sync.Once
@@ -93,6 +94,10 @@ func (l *fakeLane) Stats() lane.Stats {
 func (l *fakeLane) RTT() time.Duration        { return 10 * time.Millisecond }
 func (l *fakeLane) BaseRTT() time.Duration    { return 10 * time.Millisecond }
 func (l *fakeLane) SetPlanner(*shape.Planner) {}
+func (l *fakeLane) SetReceiveWindow(n int) bool {
+	l.window.Store(int64(n))
+	return true
+}
 func (l *fakeLane) isDone() bool {
 	select {
 	case <-l.done:

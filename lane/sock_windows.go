@@ -63,3 +63,6 @@ func readTCPInfo(rc syscall.RawConn) (tcpInfo, bool) {
 }
 
 func pacedByDesign(syscall.RawConn) bool { return false }
+
+// setReceiveWindow: only Linux lets a process set a window past the system's limit.
+func setReceiveWindow(syscall.RawConn, int) bool { return false }

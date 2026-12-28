@@ -35,6 +35,9 @@ type PoolLane interface {
 	// longer than its round trip.
 	Suspect() bool
 	SetPlanner(*shape.Planner)
+	// SetReceiveWindow holds what the node may have in flight on the lane to about n bytes, and
+	// reports whether that is in force (see lane.Lane.SetReceiveWindow).
+	SetReceiveWindow(n int) bool
 }
 
 // DialRequest asks the dialer for one new lane.
@@ -93,7 +96,10 @@ type PoolConfig struct {
 	LoadLanes bool
 	// Redundant copies light traffic onto a second lane (Scheduler.Redundant).
 	Redundant bool
-	Logger    *slog.Logger
+	// ReceiveRate is the fastest the network is expected to deliver, in bytes a second, or a little
+	// more. When set, the lanes together offer the node a window for that rate (see fitWindows).
+	ReceiveRate float64
+	Logger      *slog.Logger
 	// DialTimeout bounds one lane dial. Zero means 20 s.
 	DialTimeout time.Duration
 }
@@ -486,7 +492,8 @@ func (p *Pool) loop() {
 		if p.ctx.Err() != nil {
 			return
 		}
-		next := p.maintain(time.Now())
+		now := time.Now()
+		next := min(p.maintain(now), p.fitWindows())
 		if !timer.Stop() {
 			select {
 			case <-timer.C:
@@ -1203,6 +1210,54 @@ func (p *Pool) refreshScheduler() {
 		p.lastLaneAt = time.Now()
 	}
 }
+
+// receiveWindowMin is the least the lanes offer the node together. On a short path what a rate and a
+// round trip come to is less than a radio link needs: it delivers in bursts, and its round trips swing by
+// more than such a path's.
+const receiveWindowMin = 1 << 20
+
+// fitWindows shares one receive window among the lanes, so that the node can't have more on its way than
+// the path and a short queue hold, however many lanes there are. It returns how long until it wants to
+// be called again.
+//
+// The lanes' own congestion control should see to that, but BBR doesn't: it sends up to twice what the
+// path holds, and nearly three times while a lane starts. Behind a line whose queue is short, every such
+// excess is lost, the packets behind the loss wait for it to be sent again, and the TCP connections
+// inside the tunnel slow down for the wait. Measured on a 280 Mbit/s cable line with a queue of 25 ms,
+// lanes that offered all the window they could left a tenth of it unused.
+//
+// The rate is a setting and not measured. A window worked out from what arrives also decides what
+// arrives, and shrinks step by step once a round trip is longer than expected.
+func (p *Pool) fitWindows() time.Duration {
+	if p.cfg.ReceiveRate <= 0 {
+		return time.Hour
+	}
+	var up []*laneState
+	var rtt time.Duration
+	for st := range p.lanes {
+		if !st.welcomed || st.retiring {
+			continue
+		}
+		up = append(up, st)
+		if r := st.l.BaseRTT(); r > 0 && (rtt == 0 || r < rtt) {
+			rtt = r
+		}
+	}
+	if len(up) == 0 {
+		return time.Hour
+	}
+	total := max(p.cfg.ReceiveRate*rtt.Seconds(), receiveWindowMin)
+	next := time.Hour
+	for _, st := range up {
+		if !st.l.SetReceiveWindow(int(total) / len(up)) {
+			next = windowRetry
+		}
+	}
+	return next
+}
+
+// windowRetry is how soon fitWindows runs again while a lane's window is still coming down.
+const windowRetry = 100 * time.Millisecond
 
 // flushPending sends what waited for a lane. A held keepalive goes too when
 // the lane was opened for it.
