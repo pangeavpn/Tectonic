@@ -63,3 +63,6 @@ func readTCPInfo(rc syscall.RawConn) (tcpInfo, bool) {
 }
 
 func pacedByDesign(syscall.RawConn) bool { return false }
+
+// readBBR: only Linux has BBR and says what it is doing.
+func readBBR(syscall.RawConn) (bbrInfo, bool) { return bbrInfo{}, false }

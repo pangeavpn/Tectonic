@@ -313,6 +313,8 @@ type Options struct {
 	// Urgent, above 128, is gaming mode: packets up to this size go ahead of the lane's queue,
 	// and a record carrying them leaves at once rather than wait to fill.
 	Urgent int
+	// NoRest leaves a connection that runs BBR to its cuts (see rest.go).
+	NoRest bool
 	// PingInterval, PingTimeout and Linger override the defaults.
 	PingInterval time.Duration
 	PingTimeout  time.Duration
@@ -418,6 +420,13 @@ type Lane struct {
 	// paced counts the signs that the connection spaces its packets out
 	// (see paces).
 	paced atomic.Int32
+	// rester plans the lane's rests, if its connection runs BBR; nil otherwise. restAt is when the next
+	// one is due, in ns since created, or 0, and resting the one settled or under way. fresh is set for
+	// the first record after one (guarded by mu).
+	rester  *rester
+	restAt  atomic.Int64
+	resting atomic.Pointer[rest]
+	fresh   bool
 	// limit is the session's send limit, if it has one, and the counters
 	// below what the connection had done when the lane last looked
 	// (guarded by pingMu).
@@ -546,6 +555,9 @@ func New(conn net.Conn, r io.Reader, opts Options) *Lane {
 				if l.lowat {
 					if pacedByDesign(rc) {
 						l.paced.Store(pacedAfter)
+						if _, ok := readBBR(rc); ok && !opts.NoRest {
+							l.rester = &rester{}
+						}
 					}
 					l.noteTCPInfo(ti, now)
 				}
@@ -680,6 +692,9 @@ func (l *Lane) Send(pkt []byte) bool {
 		// traffic the same room whether the estimate is right or, as while
 		// a connection is still in slow start, well behind.
 		limit := max(minQueueDelay, time.Duration(l.srtt.Load()))
+		if r := l.resting.Load(); r != nil {
+			limit += r.still(l.dataAt[0], now)
+		}
 		if l.queued+n > maxQueueBytes || now.UnixNano()-l.dataAt[0] > int64(limit) {
 			l.mu.Unlock()
 			return false
@@ -895,7 +910,7 @@ func (l *Lane) eta(n int, now time.Time) time.Duration {
 			if d := math.Float64frombits(l.drain.Load()); d > 0 {
 				wait = max(wait, time.Duration(float64(q)/d*float64(time.Second)))
 			}
-			return wait + l.RTT()/2
+			return wait + l.RTT()/2 + l.restDelay(now, wait)
 		}
 		return l.backlog(q) + l.RTT()/2
 	}
@@ -1028,9 +1043,12 @@ type Stats struct {
 	Retransmitting bool
 	TCPInfo        bool // estimates come from TCP_INFO rather than PING/PONG
 	NotSentLowat   bool // TCP_NOTSENT_LOWAT is in effect; otherwise the lane paces on PONGs
-	Unconfirmed    uint64
-	Window         uint64 // the cap on unconfirmed bytes without TCP_NOTSENT_LOWAT
-	PingsOut       int
+	// Rests is how many times the lane rested, and Cuts how many times BBR cut it to four packets a round
+	// trip all the same (see rest.go).
+	Rests, Cuts uint64
+	Unconfirmed uint64
+	Window      uint64 // the cap on unconfirmed bytes without TCP_NOTSENT_LOWAT
+	PingsOut    int
 }
 
 // Stats returns a snapshot of the lane's counters.
@@ -1039,7 +1057,13 @@ func (l *Lane) Stats() Stats {
 	pings := len(l.pings)
 	l.pingMu.Unlock()
 	unconfirmed := l.unconfirmed()
+	var rests, cuts uint64
+	if l.rester != nil {
+		rests, cuts = l.rester.counts()
+	}
 	return Stats{
+		Rests:          rests,
+		Cuts:           cuts,
 		NotSentLowat:   l.lowat,
 		Unconfirmed:    unconfirmed,
 		Window:         uint64(l.windowBytes()),
@@ -1444,6 +1468,14 @@ func (l *Lane) writeLoop() error {
 		}
 
 		now := time.Now()
+		if wait := l.rest(now); wait > 0 && !l.closing {
+			l.napping = true
+			drainFrom = time.Time{}
+			if !l.sleep(timer, wait) {
+				return nil
+			}
+			continue
+		}
 		pl := l.planner.Load()
 		kaOnly := len(carry) == 0 && len(l.ctrl) == 0 && len(l.small) == 0 && l.keepalives == len(l.data)
 		idle := kaOnly && now.Sub(l.lastActive) >= pl.IdleAfter()
@@ -1525,6 +1557,9 @@ func (l *Lane) writeLoop() error {
 		dataOK := !barred
 		tailRec := tail
 		tail = false
+		// The first record after a rest is more than a lone small packet (see rest.go).
+		fresh := l.fresh
+		l.fresh = false
 
 		// The rest of a frame the last record began goes first. Nothing
 		// may come between the two parts of a frame, so a record that
@@ -1553,6 +1588,9 @@ func (l *Lane) writeLoop() error {
 			if l.lowat {
 				if s := l.sock.Load(); s != nil {
 					limit = s.recordLimit()
+				}
+				if fresh {
+					limit = max(limit, restStart)
 				}
 			}
 			// A PING rides at the end of a record; if one is due, it
@@ -1713,7 +1751,7 @@ func (l *Lane) writeLoop() error {
 		// record waits to follow, which cannot go between the parts of a
 		// packet, nor once the lane is closing.
 		var head int
-		if mode == shape.Bulk && !cut && lastAt >= 0 && !ackWaits && !closing && len(buf) < shape.MaxRecord {
+		if mode == shape.Bulk && !cut && !fresh && lastAt >= 0 && !ackWaits && !closing && len(buf) < shape.MaxRecord {
 			if head = pl.Cut(len(buf) - lastAt); head > 0 {
 				frame = append(frame[:0], buf[lastAt:]...)
 				buf = buf[:lastAt]
@@ -1743,8 +1781,12 @@ func (l *Lane) writeLoop() error {
 		// finishes a packet a bulk record cut, if it holds nothing else
 		// of size: where the cut fell already decided its length. Any
 		// other is padded.
-		if !cut && len(buf) < shape.MaxRecord && !(tailRec && pkts == 0 && len(buf) >= shape.CutMin) {
-			buf = wire.AppendPadding(buf, pl.Padding(mode, len(buf)))
+		if !cut && len(buf) < shape.MaxRecord && (fresh || !(tailRec && pkts == 0 && len(buf) >= shape.CutMin)) {
+			padding := pl.Padding(mode, len(buf))
+			if more := restStart - len(buf); fresh && more > padding && wire.CanPad(more) {
+				padding = more
+			}
+			buf = wire.AppendPadding(buf, padding)
 		}
 		// Only this goroutine writes, so the totals after the write are
 		// known now; record the PING's before a fast PONG can arrive.

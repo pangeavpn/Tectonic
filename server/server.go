@@ -72,6 +72,9 @@ type Config struct {
 	// 6 by default, and MaxLanesCellular (3) for clients on cellular.
 	MaxLanes         int
 	MaxLanesCellular int
+	// NoRest has lanes that run BBR leave its cuts as they come, rather than rest for a moment to be
+	// spared them (see lane.Options.NoRest).
+	NoRest bool
 	// ResumeWindow is how long a session outlives its last lane (60 s).
 	ResumeWindow time.Duration
 	// MaxSessionsPerKey is how many sessions one key_id holds at once (4).

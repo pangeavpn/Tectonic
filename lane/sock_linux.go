@@ -64,3 +64,19 @@ func pacedByDesign(rc syscall.RawConn) bool {
 	})
 	return strings.HasPrefix(name, "bbr")
 }
+
+// readBBR returns what BBR says about the connection, if that is what it runs.
+func readBBR(rc syscall.RawConn) (bbrInfo, bool) {
+	var bi *unix.TCPBBRInfo
+	var err error
+	if cerr := rc.Control(func(fd uintptr) {
+		bi, err = unix.GetsockoptTCPCCBBRInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_CC_INFO)
+	}); cerr != nil || err != nil || bi == nil || bi.Min_rtt == 0 {
+		return bbrInfo{}, false
+	}
+	return bbrInfo{
+		minRTT: time.Duration(bi.Min_rtt) * time.Microsecond,
+		// Only the cut runs with no gain on the window: 1, in units of 1/256.
+		probing: bi.Cwnd_gain == 1<<8,
+	}, true
+}

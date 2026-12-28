@@ -191,6 +191,7 @@ func (l *Lane) noteTCPInfo(ti tcpInfo, now time.Time) *sockState {
 	}
 	l.sock.Store(s)
 	l.sockPoll.Store(now.UnixNano())
+	l.noteBBR(now)
 	return s
 }
 

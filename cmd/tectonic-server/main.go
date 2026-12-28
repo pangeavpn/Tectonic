@@ -117,6 +117,7 @@ func serve(args []string) error {
 	cdnSecretFile := fs.String("cdn-secret-file", "", "file holding the secret the CDN signs with")
 	logLevel := fs.String("log-level", "info", "debug, info, warn or error")
 	congestion := fs.String("congestion", "bbr", "congestion control for the node's connections, where the kernel has it: BBR carries several times what cubic does over a lossy path (empty keeps the kernel's)")
+	noRest := fs.Bool("no-rest", false, "leave BBR to stop each busy connection for 200 ms every ten seconds, rather than have it rest for a moment instead")
 	fs.Parse(args)
 
 	var level slog.Level
@@ -215,6 +216,7 @@ func serve(args []string) error {
 		MaxSessions:        *maxSessions,
 		MaxSessionsPerKey:  *maxPerKey,
 		Shaping:            profile,
+		NoRest:             *noRest,
 		Revoked:            rev,
 		Logger:             log,
 	}

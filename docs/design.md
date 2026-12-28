@@ -250,6 +250,21 @@ So a session has a send limit of its own, shared by its lanes.
 
 The figures come from `TCP_INFO`, so the limit works where a lane has it and stays off elsewhere. Windows is left out on purpose: fed from `SIO_TCP_INFO`, the limit held a Windows uplink's queue in gaming mode no lower than the lanes' own pacing on `PONG`s already did.
 
+### When BBR stops to take a reading
+
+BBR goes by the shortest round trip it has seen. When that reading is ten seconds old it cuts the connection to four packets a round trip for 200 ms, to drain the queue and take another. In the tunnel that stops more than the one lane: what the lane had been given waits in the kernel, the receiver holds everything behind it to keep the order, and the TCP connections inside run out of acknowledgements. Under a download the whole tunnel stood still for a quarter of a second, once every ten seconds for each lane.
+
+The kernel leaves the cut out for a connection that has just started again with nothing in flight, because its queue has drained already, and takes the reading from the first acknowledgement. So a busy lane on BBR rests:
+
+- **It stops writing** in time for its last acknowledgement to come back before the reading expires, and starts again so that the first one comes back after. That takes 20 to 40 ms on a short path and about a round trip on a long one. The lane reads the round trip BBR goes by from the kernel (`TCP_CC_INFO`), and a change in it says when the reading was taken.
+- **The other lanes carry on.** The lane's estimate includes the rest for every packet that would still be queued when it begins, so the scheduler turns to the other lanes in time and the queue is nearly empty by then. What does wait is not counted as old when the queue is checked for being full.
+- **Its first record is at least three segments long,** padded if need be. The kernel takes no reading from the acknowledgement of a lone small packet, which the other end may have delayed, and the next one would bring the cut.
+- **It is not worth it everywhere.** A lane with little in flight doesn't rest, nor one whose round trip has shot up, for which the rest would be longer than the cut. A segment lost just before a rest is acknowledged too late, and the cut comes all the same. After three of those in a row the lane takes no rests for two minutes.
+
+On a simulated line of 200 Mbit/s and 14.5 ms, a download through two lanes went from 171.8 to 175.2 Mbit/s (means of five runs of 30 s each, taken in turn), and the 50 ms stretches in which it all but stopped from 19 to 5 a run. All 20 rests spared the lane its cut. On paths that lose packets, 50 Mbit/s with 150 ms and 0.1% loss, 30 Mbit/s with 70 ms and bursts of loss, and 20 Mbit/s with 200 ms and 2%, the rate was the same within the noise. A segment lost just before a rest spoils it, so there 30 of 39, 15 of 21 and 1 of 15 rests spared the lane its cut, and loss costs a download far more than the cut does.
+
+The node's `-no-rest` turns this off. It does nothing on a connection that doesn't run BBR.
+
 ### Putting packets back in order
 
 Lanes are separate TCP connections, so packets spread across them arrive out of order. A TCP connection *inside* the tunnel reads a packet that turns up late as a lost one: it retransmits and slows down for a loss that never happened. The receiver therefore merges the lanes back into one ordered stream before handing packets to WireGuard.

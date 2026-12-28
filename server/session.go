@@ -99,6 +99,7 @@ func (s *Server) startLane(conn, raw net.Conn, r io.Reader, h wire.Hello) bool {
 		InitialRTT: ss.baseRTT(),
 		Limiter:    &ss.limit,
 		Urgent:     urgent,
+		NoRest:     s.cfg.NoRest,
 		Logger:     s.log,
 		Handler: lane.Handler{
 			Data: func(l *lane.Lane, pkt []byte) { src.Push(pkt, l.BaseRTT()) },
