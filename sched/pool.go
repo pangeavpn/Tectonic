@@ -60,8 +60,8 @@ type DialRequest struct {
 	Planner *shape.Planner
 	// Limiter is the session's send limit, to be installed on the lane.
 	Limiter lane.Limiter
-	// Capped says the pool finds each connection capped separately, which the lane's HELLO tells the
-	// node, whose send limit then stands down too.
+	// Capped has the lane's HELLO ask the node to stand its send limit down: the pool finds each
+	// connection capped separately, or bounds what is on its way itself (PoolConfig.ReceiveRate).
 	Capped bool
 	// Reason says why the lane is wanted, for logs: "first", "pool",
 	// "churn", "idle", "probe", "reopen" or "reconnect".
@@ -96,8 +96,9 @@ type PoolConfig struct {
 	LoadLanes bool
 	// Redundant copies light traffic onto a second lane (Scheduler.Redundant).
 	Redundant bool
-	// ReceiveRate is the fastest the network is expected to deliver, in bytes a second, or a little
-	// more. When set, the lanes together offer the node a window for that rate (see fitWindows).
+	// ReceiveRate is what the network delivers at its fastest, in bytes a second. When set, the lanes
+	// together offer the node a window for that rate (see fitWindows), and tell it that its own send
+	// limit is not needed: that limit makes room by holding the session to nine tenths of the path.
 	ReceiveRate float64
 	Logger      *slog.Logger
 	// DialTimeout bounds one lane dial. Zero means 20 s.
@@ -838,7 +839,8 @@ func (p *Pool) sampleThrottle(now time.Time, live int) int {
 // dial opens a lane in the background. replaces is the lane it will take
 // over from, for churn.
 func (p *Pool) dial(now time.Time, reason string, replaces *laneState) {
-	req := DialRequest{Reason: reason, Planner: p.planner, Limiter: &p.limit, Capped: p.thr.throttled}
+	req := DialRequest{Reason: reason, Planner: p.planner, Limiter: &p.limit,
+		Capped: p.thr.throttled || p.cfg.ReceiveRate > 0}
 	if p.haveSession && (p.liveCount() > 0 || now.Sub(p.lastLaneAt) < p.welcome.ResumeWindow) {
 		req.Join = true
 		req.SessionID = p.session
@@ -1211,10 +1213,10 @@ func (p *Pool) refreshScheduler() {
 	}
 }
 
-// receiveWindowMin is the least the lanes offer the node together. On a short path what a rate and a
-// round trip come to is less than a radio link needs: it delivers in bursts, and its round trips swing by
-// more than such a path's.
-const receiveWindowMin = 1 << 20
+// receiveQueue is how long a queue the lanes' windows leave room for beyond the path itself. Without one
+// a radio link, which delivers in bursts, runs dry between them; a longer one is more than the queue of a
+// home line holds.
+const receiveQueue = 20 * time.Millisecond
 
 // fitWindows shares one receive window among the lanes, so that the node can't have more on its way than
 // the path and a short queue hold, however many lanes there are. It returns how long until it wants to
@@ -1246,7 +1248,10 @@ func (p *Pool) fitWindows() time.Duration {
 	if len(up) == 0 {
 		return time.Hour
 	}
-	total := max(p.cfg.ReceiveRate*rtt.Seconds(), receiveWindowMin)
+	if rtt == 0 {
+		return windowRetry // no lane has measured the path yet
+	}
+	total := p.cfg.ReceiveRate * (rtt + receiveQueue).Seconds()
 	next := time.Hour
 	for _, st := range up {
 		if !st.l.SetReceiveWindow(int(total) / len(up)) {
@@ -1256,7 +1261,8 @@ func (p *Pool) fitWindows() time.Duration {
 	return next
 }
 
-// windowRetry is how soon fitWindows runs again while a lane's window is still coming down.
+// windowRetry is how soon fitWindows runs again while it waits for a round trip or for a lane's window
+// to come down.
 const windowRetry = 100 * time.Millisecond
 
 // flushPending sends what waited for a lane. A held keepalive goes too when

@@ -343,6 +343,54 @@ func TestPoolGivesEveryLaneTheSessionsSendLimit(t *testing.T) {
 	}
 }
 
+// offered waits until the lanes have been told to offer want each.
+func offered(t *testing.T, want int64, lanes ...*fakeLane) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for _, l := range lanes {
+		for l.window.Load() != want {
+			if time.Now().After(deadline) {
+				t.Fatalf("a lane offers %d bytes, want %d", l.window.Load(), want)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+}
+
+// Told how fast its line is, a pool's lanes share the window that rate and a short queue fill, however
+// many there are, and each asks the node to stand its own send limit down.
+func TestPoolSharesOneReceiveWindow(t *testing.T) {
+	const rate = 30e6
+	total := int64(rate * (10*time.Millisecond + receiveQueue).Seconds()) // a fake lane's round trip is 10 ms
+	d := newFakeDialer()
+	d.welcome = 1
+	p := newTestPool(t, d, PoolConfig{ReceiveRate: rate, BaseLanes: 3})
+	l1, l2, l3 := d.next(t), d.next(t), d.next(t)
+	offered(t, total/3, l1, l2, l3)
+	for _, l := range []*fakeLane{l1, l2, l3} {
+		if !l.req.Capped {
+			t.Fatal("a lane leaves the node's send limit in force")
+		}
+	}
+	// What a lane that is gone offered goes to the others and to the one that replaces it.
+	l2.end(errors.New("reset"))
+	offered(t, total/3, l1, l3, d.next(t))
+	if n := p.Stats().Lanes; n != 3 {
+		t.Fatalf("%d lanes, want 3", n)
+	}
+}
+
+func TestPoolLeavesTheReceiveWindowAloneWithoutARate(t *testing.T) {
+	d := newFakeDialer()
+	d.welcome = 1
+	newTestPool(t, d, PoolConfig{})
+	l := d.next(t)
+	time.Sleep(100 * time.Millisecond)
+	if n := l.window.Load(); n != 0 || l.req.Capped {
+		t.Fatalf("a lane was told to offer %d bytes (capped %v)", n, l.req.Capped)
+	}
+}
+
 // How many lanes a busy tunnel runs is configurable, because it is the
 // strongest thing a passive observer has: a browser holds one connection
 // open to an origin. Throttle detection still grows the pool from whatever

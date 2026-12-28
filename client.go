@@ -236,10 +236,11 @@ type Config struct {
 	// Lanes is how many lanes a busy tunnel runs before throttle detection adds any. Zero means
 	// sched.DefaultBaseLanes while it carries a load, and one, as a browser holds, while it doesn't.
 	Lanes int
-	// ReceiveRate, in bytes a second, is for a client that stays on one line and knows about how fast
-	// it is: the lanes then offer the node no more window than that rate fills, which keeps a line with
-	// a short queue from dropping what doesn't fit. A rate above the line's costs little; one below it
-	// caps the tunnel. Zero leaves the windows to the kernel. Linux only, with CAP_NET_ADMIN.
+	// ReceiveRate, in bytes a second, is for a client that stays on one line and knows how fast that
+	// line is: the lanes then offer the node no more window than the rate and a short queue fill, which
+	// keeps the line from dropping what doesn't fit, and the node no longer holds a Redundant session
+	// below what the path delivers. Zero leaves the windows to the kernel. Only for Linux with
+	// CAP_NET_ADMIN: elsewhere the windows stay as they are and nothing bounds the queue.
 	ReceiveRate float64
 	Logger      *slog.Logger
 }
