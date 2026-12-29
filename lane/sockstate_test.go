@@ -252,3 +252,24 @@ func TestPacingIsTakenFromWhatTheConnectionDoes(t *testing.T) {
 		t.Fatalf("pacing %v after the connection was seen to pace", s.pacing)
 	}
 }
+
+// Two readings that overlap can leave the time of the one and the figures of the other. Unless the lane
+// writes, nothing but the next caller of kernel puts that right.
+func TestAConnectionIsReadAgainAfterTwoReadingsCrossed(t *testing.T) {
+	for _, off := range []time.Duration{-time.Microsecond, time.Microsecond} {
+		l, _ := pipeLane(t, nil)
+		now := time.Now()
+		l.sock.Store(&sockState{at: now, cwnd: 100 * 1448, inflight: 50 * 1448, rtt: 30 * time.Millisecond})
+		l.sockPoll.Store(now.Add(off).UnixNano()) // the other reading's
+		later := now.Add(5 * time.Millisecond)
+		l.kernel(later)
+		if got := l.sockPoll.Load(); got != later.UnixNano() {
+			t.Errorf("off by %v: the connection was not read again", off)
+		}
+		// One reading at a time: another caller just after goes on with what there is.
+		l.kernel(later.Add(sockMaxAge / 2))
+		if got := l.sockPoll.Load(); got != later.UnixNano() {
+			t.Errorf("off by %v: read again within %v", off, sockMaxAge/2)
+		}
+	}
+}

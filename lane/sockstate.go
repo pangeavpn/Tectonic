@@ -132,8 +132,9 @@ func (l *Lane) kernel(now time.Time) *sockState {
 		return nil
 	}
 	if now.Sub(s.at) > sockMaxAge && (s.inflight > 0 || s.notsent > 0) {
-		if at := s.at.UnixNano(); l.sockPoll.CompareAndSwap(at, now.UnixNano()) {
-			// One caller reads; the others go on with what there is.
+		// One caller reads; the others go on with what there is. sockPoll goes by itself, since readings
+		// that overlap can leave another time in it than in s.
+		if at := l.sockPoll.Load(); now.UnixNano()-at > int64(sockMaxAge) && l.sockPoll.CompareAndSwap(at, now.UnixNano()) {
 			if ns := l.readSock(now); ns != nil {
 				return ns
 			}
