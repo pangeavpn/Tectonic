@@ -15,3 +15,5 @@ func pacedByDesign(syscall.RawConn) bool { return false }
 
 // readBBR: only Linux has BBR and says what it is doing.
 func readBBR(syscall.RawConn) (bbrInfo, bool) { return bbrInfo{}, false }
+
+func setReceiveWindow(syscall.RawConn, int) bool { return false }

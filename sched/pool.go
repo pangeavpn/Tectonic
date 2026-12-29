@@ -35,6 +35,9 @@ type PoolLane interface {
 	// longer than its round trip.
 	Suspect() bool
 	SetPlanner(*shape.Planner)
+	// SetReceiveWindow holds what the node may have in flight on the lane to about n bytes, and
+	// reports whether that is in force (see lane.Lane.SetReceiveWindow).
+	SetReceiveWindow(n int) bool
 }
 
 // DialRequest asks the dialer for one new lane.
@@ -57,8 +60,8 @@ type DialRequest struct {
 	Planner *shape.Planner
 	// Limiter is the session's send limit, to be installed on the lane.
 	Limiter lane.Limiter
-	// Capped says the pool finds each connection capped separately, which the lane's HELLO tells the
-	// node, whose send limit then stands down too.
+	// Capped has the lane's HELLO ask the node to stand its send limit down: the pool finds each
+	// connection capped separately, or bounds what is on its way itself (PoolConfig.ReceiveRate).
 	Capped bool
 	// Reason says why the lane is wanted, for logs: "first", "pool",
 	// "churn", "idle", "probe", "reopen" or "reconnect".
@@ -93,7 +96,11 @@ type PoolConfig struct {
 	LoadLanes bool
 	// Redundant copies light traffic onto a second lane (Scheduler.Redundant).
 	Redundant bool
-	Logger    *slog.Logger
+	// ReceiveRate is what the network delivers at its fastest, in bytes a second. When set, the lanes
+	// together offer the node a window for that rate (see fitWindows), and tell it that its own send
+	// limit is not needed: that limit makes room by holding the session to nine tenths of the path.
+	ReceiveRate float64
+	Logger      *slog.Logger
 	// DialTimeout bounds one lane dial. Zero means 20 s.
 	DialTimeout time.Duration
 }
@@ -486,7 +493,8 @@ func (p *Pool) loop() {
 		if p.ctx.Err() != nil {
 			return
 		}
-		next := p.maintain(time.Now())
+		now := time.Now()
+		next := min(p.maintain(now), p.fitWindows())
 		if !timer.Stop() {
 			select {
 			case <-timer.C:
@@ -831,7 +839,8 @@ func (p *Pool) sampleThrottle(now time.Time, live int) int {
 // dial opens a lane in the background. replaces is the lane it will take
 // over from, for churn.
 func (p *Pool) dial(now time.Time, reason string, replaces *laneState) {
-	req := DialRequest{Reason: reason, Planner: p.planner, Limiter: &p.limit, Capped: p.thr.throttled}
+	req := DialRequest{Reason: reason, Planner: p.planner, Limiter: &p.limit,
+		Capped: p.thr.throttled || p.cfg.ReceiveRate > 0}
 	if p.haveSession && (p.liveCount() > 0 || now.Sub(p.lastLaneAt) < p.welcome.ResumeWindow) {
 		req.Join = true
 		req.SessionID = p.session
@@ -1203,6 +1212,58 @@ func (p *Pool) refreshScheduler() {
 		p.lastLaneAt = time.Now()
 	}
 }
+
+// receiveQueue is how long a queue the lanes' windows leave room for beyond the path itself. Without one
+// a radio link, which delivers in bursts, runs dry between them; a longer one is more than the queue of a
+// home line holds.
+const receiveQueue = 20 * time.Millisecond
+
+// fitWindows shares one receive window among the lanes, so that the node can't have more on its way than
+// the path and a short queue hold, however many lanes there are. It returns how long until it wants to
+// be called again.
+//
+// The lanes' own congestion control should see to that, but BBR doesn't: it sends up to twice what the
+// path holds, and nearly three times while a lane starts. Behind a line whose queue is short, every such
+// excess is lost, the packets behind the loss wait for it to be sent again, and the TCP connections
+// inside the tunnel slow down for the wait. Measured on a 280 Mbit/s cable line with a queue of 25 ms,
+// lanes that offered all the window they could left a tenth of it unused.
+//
+// The rate is a setting and not measured. A window worked out from what arrives also decides what
+// arrives, and shrinks step by step once a round trip is longer than expected.
+func (p *Pool) fitWindows() time.Duration {
+	if p.cfg.ReceiveRate <= 0 {
+		return time.Hour
+	}
+	var up []*laneState
+	var rtt time.Duration
+	for st := range p.lanes {
+		if !st.welcomed || st.retiring {
+			continue
+		}
+		up = append(up, st)
+		if r := st.l.BaseRTT(); r > 0 && (rtt == 0 || r < rtt) {
+			rtt = r
+		}
+	}
+	if len(up) == 0 {
+		return time.Hour
+	}
+	if rtt == 0 {
+		return windowRetry // no lane has measured the path yet
+	}
+	total := p.cfg.ReceiveRate * (rtt + receiveQueue).Seconds()
+	next := time.Hour
+	for _, st := range up {
+		if !st.l.SetReceiveWindow(int(total) / len(up)) {
+			next = windowRetry
+		}
+	}
+	return next
+}
+
+// windowRetry is how soon fitWindows runs again while it waits for a round trip or for a lane's window
+// to come down.
+const windowRetry = 100 * time.Millisecond
 
 // flushPending sends what waited for a lane. A held keepalive goes too when
 // the lane was opened for it.

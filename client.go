@@ -235,8 +235,14 @@ type Config struct {
 	Churn sched.Churn
 	// Lanes is how many lanes a busy tunnel runs before throttle detection adds any. Zero means
 	// sched.DefaultBaseLanes while it carries a load, and one, as a browser holds, while it doesn't.
-	Lanes  int
-	Logger *slog.Logger
+	Lanes int
+	// ReceiveRate, in bytes a second, is for a client that stays on one line and knows how fast that
+	// line is: the lanes then offer the node no more window than the rate and a short queue fill, which
+	// keeps the line from dropping what doesn't fit, and the node no longer holds a Redundant session
+	// below what the path delivers. Zero leaves the windows to the kernel. Only for Linux with
+	// CAP_NET_ADMIN: elsewhere the windows stay as they are and nothing bounds the queue.
+	ReceiveRate float64
+	Logger      *slog.Logger
 }
 
 // Errors returned by the client.
@@ -302,14 +308,15 @@ func Dial(ctx context.Context, cfg Config) (*Conn, error) {
 		rdWake: make(chan struct{}),
 	}
 	c.pool = sched.NewPool(sched.PoolConfig{
-		Dial:      d.dial,
-		Receive:   c.recv.put,
-		Profiles:  d.profiles,
-		Churn:     cfg.Churn,
-		BaseLanes: cfg.Lanes,
-		LoadLanes: cfg.Lanes == 0,
-		Redundant: cfg.Redundant,
-		Logger:    log,
+		Dial:        d.dial,
+		Receive:     c.recv.put,
+		Profiles:    d.profiles,
+		Churn:       cfg.Churn,
+		BaseLanes:   cfg.Lanes,
+		LoadLanes:   cfg.Lanes == 0,
+		Redundant:   cfg.Redundant,
+		ReceiveRate: cfg.ReceiveRate,
+		Logger:      log,
 	})
 	return c, nil
 }

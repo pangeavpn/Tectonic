@@ -52,3 +52,6 @@ func pacedByDesign(syscall.RawConn) bool { return false }
 
 // readBBR: only Linux has BBR and says what it is doing.
 func readBBR(syscall.RawConn) (bbrInfo, bool) { return bbrInfo{}, false }
+
+// setReceiveWindow: only Linux lets a process set a window past the system's limit.
+func setReceiveWindow(syscall.RawConn, int) bool { return false }

@@ -80,3 +80,23 @@ func readBBR(rc syscall.RawConn) (bbrInfo, bool) {
 		probing: bi.Cwnd_gain == 1<<8,
 	}, true
 }
+
+// setReceiveWindow has the connection offer its peer a window of about n bytes from now on, and stops
+// the kernel from raising that by itself.
+//
+// SO_RCVBUF would stop at net.core.rmem_max, which is 208 KB on most systems, so this takes the option
+// a process with CAP_NET_ADMIN has. Without that it reports false and changes nothing: a buffer set too
+// low and fixed there is worse than one the kernel sizes.
+func setReceiveWindow(rc syscall.RawConn, n int) bool {
+	var err error
+	if cerr := rc.Control(func(fd uintptr) {
+		// The kernel doubles n for its own bookkeeping, and with its default tcp_adv_win_scale offers
+		// half of the result. An earlier window clamp would still hold, so that goes first.
+		if err = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_WINDOW_CLAMP, 2*maxReceiveWindow); err == nil {
+			err = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, n)
+		}
+	}); cerr != nil {
+		return false
+	}
+	return err == nil
+}
