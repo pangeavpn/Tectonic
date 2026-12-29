@@ -1,6 +1,8 @@
 package lane
 
 import (
+	"math"
+	"slices"
 	"time"
 
 	"github.com/pangeavpn/tectonic/shape"
@@ -47,8 +49,12 @@ const (
 	// smallest seen, when a quarter of that is less, for the path to count
 	// as queueing.
 	queuedMin = 5 * time.Millisecond
+	// See counts. Three stretches count, since a lane that rests (see rest.go) delivers next to nothing in
+	// one or two.
+	countedSpan = 100 * time.Millisecond
 	// limitSegments is over how many of the last segments sent their size is averaged.
 	limitSegments = 512
+	countedQueue  = 100 * time.Millisecond
 )
 
 // sockState is what the kernel last said about a lane's connection.
@@ -64,6 +70,11 @@ type sockState struct {
 	// rto is the retransmission timeout: Linux halves the window of a
 	// connection for each rto it sits idle.
 	rto time.Duration
+}
+
+// empty reports whether the connection is known to hold nothing, on its way or not sent yet.
+func (s *sockState) empty() bool {
+	return s != nil && s.inflight == 0 && s.notsent == 0
 }
 
 // wait estimates how long it takes the connection to send the last of q
@@ -176,7 +187,7 @@ func (l *Lane) noteTCPInfo(ti tcpInfo, now time.Time) *sockState {
 		l.lastRetrans.Store(now.UnixNano())
 	}
 	l.lastRetransN = max(l.lastRetransN, ti.retrans)
-	progress, report := l.progress(ti)
+	progress, report := l.progress(ti, now)
 	l.pingMu.Unlock()
 	if report {
 		l.limit.Report(now, progress)
@@ -220,8 +231,8 @@ func (l *Lane) paces(ti tcpInfo) bool {
 // progress works out what the connection has done since the lane last
 // reported to the session's send limit, and whether there is anything to
 // report. Called with pingMu held.
-func (l *Lane) progress(ti tcpInfo) (Progress, bool) {
-	if l.limit == nil || ti.bytesSent == 0 {
+func (l *Lane) progress(ti tcpInfo, now time.Time) (Progress, bool) {
+	if l.limit == nil || l.limLeft || ti.bytesSent == 0 {
 		return Progress{}, false
 	}
 	first := !l.limInit
@@ -230,7 +241,7 @@ func (l *Lane) progress(ti tcpInfo) (Progress, bool) {
 		// turn; an older one has nothing to add.
 		return Progress{}, false
 	}
-	p := Progress{RTT: ti.rtt}
+	p := Progress{RTT: ti.rtt, MinRTT: ti.minRTT}
 	if !first {
 		p.Sent = ti.bytesSent - l.limSent
 		p.Resent = ti.bytesResent - l.limResent
@@ -247,6 +258,12 @@ func (l *Lane) progress(ti tcpInfo) (Progress, bool) {
 		}
 		p.Delivered = uint64(float64(ti.delivered-l.limDelivered) * size)
 	}
+	if p.Delivered > 0 {
+		p.Since = max(now.Sub(l.limRead), 0)
+	}
+	l.limRead = now
+	out := l.counts(ti.inflight+ti.notsent, float64(p.Delivered), ti.minRTT, now)
+	p.Outstanding, l.limOut = out-l.limOut, out
 	// A queue on the path shows as a round trip well above the least the
 	// connection has seen.
 	p.Queued = ti.minRTT > 0 && ti.rtt > ti.minRTT+max(ti.minRTT/4, queuedMin)
@@ -255,5 +272,49 @@ func (l *Lane) progress(ti tcpInfo) (Progress, bool) {
 
 	// Acknowledgements keep arriving after the lane has stopped sending,
 	// so what was delivered is worth reporting by itself.
-	return p, !first && (p.Sent > 0 || p.Delivered > 0)
+	report := !first && (p.Sent > 0 || p.Delivered > 0) || p.Outstanding != 0
+	if report && !l.limIn {
+		p.Lanes, l.limIn = 1, true
+	}
+	return p, report
+}
+
+// counts returns how much of what the connection holds is to count against what the session may have on its
+// way, when it has just delivered so much: no more than twice what a path that delivers as this one has
+// lately would hold with a queue of countedQueue. A lane on a path that is fading or dead, or whose peer has
+// stopped reading, holds what it holds for seconds or minutes, and the lanes that should take over from it
+// would have no room. Called with pingMu held.
+func (l *Lane) counts(holds, delivered float64, minRTT time.Duration, now time.Time) int64 {
+	most := func() float64 {
+		return 2 * slices.Max(l.limRates[:]) * (minRTT + countedQueue).Seconds()
+	}
+	// A lane that had next to nothing on its way and now sends in earnest is measured afresh: the first
+	// bytes are not acknowledged for a round trip.
+	little := max(most(), restBusy)
+	if l.limIdle || l.limFrom.IsZero() || holds > little && l.limHeld <= little {
+		l.limFrom, l.limGot = now.Add(minRTT), 0
+		l.limRates = [3]float64{math.Inf(1)}
+	}
+	l.limIdle, l.limHeld = holds == 0, holds
+	l.limGot += delivered
+	if d := now.Sub(l.limFrom); d >= max(countedSpan, minRTT) {
+		copy(l.limRates[1:], l.limRates[:])
+		l.limRates[0] = l.limGot / d.Seconds()
+		l.limFrom, l.limGot = now, 0
+	}
+	return int64(min(holds, most()))
+}
+
+// leaveLimit takes what the connection of a lane that has ended still held out of the session's count.
+func (l *Lane) leaveLimit() {
+	if l.limit == nil {
+		return
+	}
+	l.pingMu.Lock()
+	out, in := l.limOut, l.limIn
+	l.limOut, l.limLeft = 0, true
+	l.pingMu.Unlock()
+	if in {
+		l.limit.Report(time.Now(), Progress{Outstanding: -out, Lanes: -1})
+	}
 }

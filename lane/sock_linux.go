@@ -49,6 +49,9 @@ func readTCPInfo(rc syscall.RawConn) (tcpInfo, bool) {
 		segsSent:    ti.Data_segs_out,
 		delivered:   ti.Delivered,
 	}
+	if ti.Min_rtt == ^uint32(0) {
+		info.minRTT = 0 // no sample yet
+	}
 	if ti.Pacing_rate != ^uint64(0) {
 		info.pacing = float64(ti.Pacing_rate)
 	}

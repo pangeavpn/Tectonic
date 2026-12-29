@@ -119,7 +119,10 @@ modprobe tcp_bbr && echo tcp_bbr > /etc/modules-load.d/tcp_bbr.conf
 BBR stops a busy connection for 200 ms every ten seconds. The node has it
 rest for a moment instead, which costs a download less
 ([how](docs/design.md#when-bbr-stops-to-take-a-reading)); `-no-rest` turns
-that off.
+that off. BBR also keeps so much on its way that two connections overflow a
+home line's queue between them, so the node bounds what a session has on its
+way ([how](docs/design.md#when-the-lanes-overfill-a-short-queue));
+`-no-bound` turns that off.
 
 On first run the node creates its default certificate (`default.crt`) and
 logs its pin. The certificate is self-signed for `localhost`;

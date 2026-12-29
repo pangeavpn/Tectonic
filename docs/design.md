@@ -251,6 +251,39 @@ So a session has a send limit of its own, shared by its lanes.
 
 The figures come from `TCP_INFO`, so the limit works where a lane has it and stays off elsewhere. Windows is left out on purpose: fed from `SIO_TCP_INFO`, the limit held a Windows uplink's queue in gaming mode no lower than the lanes' own pacing on `PONG`s already did.
 
+### When the lanes overfill a short queue
+
+BBR has up to twice as much on its way as it takes the path to hold. One connection gets away with that on most lines. A session has two or more on the same one, and where the queue there is short, as a cable line's is, they overflow it several times a second, both at once. The send limit above lets that be: the queue holds, and under 5% is lost. But the receiver keeps everything behind each loss waiting until it has been sent again, and the TCP connections inside slow down. In the evening, when the line itself carries less, it is worse.
+
+So the node bounds how much a session has on its way, over all its lanes: the most it has delivered a second in the last ten seconds, times the round trip and a margin of 20 ms. A lane that finds the bound reached holds its DATA until acknowledgements make room. The bound decides what is delivered, and what is delivered decides the bound, so most of it is there to keep it from lowering itself:
+
+- **None until the rate has stopped growing,** for half a second or five round trips.
+- **It opens for a moment,** by a third, every two to eight seconds. If an eighth more comes through than before, twice in a row, the margin was too small and grows by half. If nothing more does, it shrinks again.
+- **It makes room for acknowledgements that come in batches,** as they do from cable modems, Wi-Fi and phones. They count as on their way until they come. A batch shows as more delivered at once than the path carries in that time, which is how BBR measures it too, and the margin is no less than an average one.
+- **It stands down on a path it doesn't fit,** where a margin of 100 ms isn't enough, or where the round trip is over 100 ms longer than the bound's own queue explains: behind an upload that fills the line, say. That is for 30 s the first time and twice as long each time after, as with the send limit.
+- **Each lane counts for what it can have on its way.** A lane left on a dead path holds what it holds until it times out, and one that goes by the CDN ends next to the node. So a lane counts for no more than twice what it has lately delivered would need, and its round trip by how much it delivers. A lane with nothing on its way is never held.
+- **Loss doesn't move it.** A path that loses packets at random carries as much as before.
+
+It leaves lines under some 40 Mbit/s as they were, since it never goes below 256 KB. A client that knows its line (above) still gains from it: the rate it is told is the line's best, and the line carries less than that in the evening.
+
+In the lab (kernel path, downloads of 8 to 15 s with and without it in turn):
+
+| Line | Without | With | Difference |
+|---|---|---|---|
+| Slow cable line, 150 Mbit/s with a queue of 17 ms | 125.8 | 129.4 | +2.8% ± 0.9 |
+| The same, for a client that takes it for 200 Mbit/s | 125.0 | 129.7 | +3.7% ± 0.7 |
+| The same in gaming mode | 124.2 | 128.9 | +3.8% ± 0.7 |
+| Cable line in the evening, 200 Mbit/s, shared | 126.2 | 133.0 | +5.4% ± 1.2 |
+| 200 Mbit/s, nobody else on it | 175.0 | 178.1 | +1.7% ± 0.4 |
+| Another continent, 50 Mbit/s, 150 ms | 34.3 | 36.7 | +7% ± 6 |
+| LTE, 30 Mbit/s, 70 ms | 23.7 | 24.3 | +2.5% ± 2.5 |
+| Lossy international, 20 Mbit/s, 200 ms | 14.8 | 15.0 | +1% ± 3 |
+| 40 Mbit/s with acknowledgements 30 to 70 ms apart | 32.7 | 32.0 | −2% ± 1.3 |
+
+Rates are in Mbit/s inside the tunnel, means of 3 to 20 rounds, and the ± is one standard error. What the lanes sent again fell by a tenth to two thirds on the fast lines. Under a 4 Mbit/s cap on each connection the rate for a given number of lanes is the same. It takes up to 3% more CPU time for each byte, and on the lossy line a tenth more. None of this has been measured on a real line yet.
+
+The node's `-no-bound` turns it off.
+
 ### When BBR stops to take a reading
 
 BBR goes by the shortest round trip it has seen. When that reading is ten seconds old it cuts the connection to four packets a round trip for 200 ms, to drain the queue and take another. In the tunnel that stops more than the one lane: what the lane had been given waits in the kernel, the receiver holds everything behind it to keep the order, and the TCP connections inside run out of acknowledgements. Under a download the whole tunnel stood still for a quarter of a second, once every ten seconds for each lane.
@@ -315,7 +348,7 @@ TLS hides what's inside the traffic, but WireGuard still has a recognisable shap
 
 | Traffic state | What Tectonic does | Overhead |
 |---|---|---|
-| Bulk transfer | While more is waiting than a record holds, fills every record to the full 16 KB, as a real download does, so a packet may begin in one record and end in the next. A record that would end between packets (the queue ran dry, the lane's record limit ended it, or the lane is one [without `TCP_NOTSENT_LOWAT`](#without-tcp_notsent_lowat), which only puts whole packets in a record) ends at a point drawn evenly inside its last packet instead, and the rest of that packet goes at once in the next record. A slow lane that paces sends smaller ones (see [Choosing a lane](#choosing-a-lane)). | ≈ 0% |
+| Bulk transfer | While more is waiting than a record holds, fills every record to the full 16 KB, as a real download does, so a packet may begin in one record and end in the next. A record that would end between packets (the queue ran dry, the lane's record limit ended it, or the lane is one [without `TCP_NOTSENT_LOWAT`](#without-tcp_notsent_lowat), which only puts whole packets in a record) ends at a point drawn evenly inside its last packet instead, and the rest of that packet goes at once in the next record, or opens it when the session's send limit lets go, if that holds the lane. A slow lane that paces sends smaller ones (see [Choosing a lane](#choosing-a-lane)). | ≈ 0% |
 | Interactive | Gives a record up to a millisecond to fill, then pads it to a length drawn evenly from the band above the one its size falls in. The profile's buckets are the band edges. | Small |
 | Lane start | Sends the first flight in each direction as the records Chrome and the node's web server open with. From the client: 87 bytes, a request-sized record (460–470), and a 26 once the server answers. From the server, after the web server's own `SETTINGS` (62): the records the node's cover web server answers Chrome's first page load with, learned from the web server itself | The cover page, per lane |
 | Idle | Absorbs WireGuard keepalives into browser-like idle behaviour: holds each one a random while and pads it to a length drawn from the profile's idle sizes. Replaces the lane every minute or two, or, where WireGuard sends no keepalives, closes it and opens a fresh one when traffic resumes | Tiny |

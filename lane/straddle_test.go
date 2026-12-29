@@ -222,7 +222,7 @@ type stepLimiter struct {
 	asked int
 }
 
-func (f *stepLimiter) Wait(now time.Time) time.Duration {
+func (f *stepLimiter) Wait(now time.Time, _ bool) time.Duration {
 	f.mu.Lock()
 	f.asked++
 	hold := f.hold && f.asked > 1
@@ -312,6 +312,59 @@ func TestEndOfAPacketGoesWithWhateverIsWritten(t *testing.T) {
 	if st := l.Stats(); st.BytesSent != uint64(opening+total) || l.tracked.Load() != uint64(total) || st.PacketsSent != 21 || st.Queued != 0 {
 		t.Fatalf("lane counted %d bytes sent, %d tracked, %d packets, %d bytes still queued; wrote %d after its opening",
 			st.BytesSent, l.tracked.Load(), st.PacketsSent, st.Queued, total)
+	}
+}
+
+// onePerNap lets one record of DATA through and holds the next for a millisecond, as a bound on what the
+// session has on its way does.
+type onePerNap struct {
+	fakeLimiter
+	until time.Time
+}
+
+func (f *onePerNap) Wait(now time.Time, _ bool) time.Duration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if now.Before(f.until) {
+		return time.Millisecond
+	}
+	return 0
+}
+
+func (f *onePerNap) Wrote(now time.Time, n int) {
+	f.mu.Lock()
+	f.wrote += n
+	f.until = now.Add(time.Millisecond)
+	f.mu.Unlock()
+}
+
+// A lane that is held again and again must not send the end of each cut packet in a record of its own: half
+// the records of a download would be shorter than a packet, which no web server's are.
+func TestAHeldTransferSendsNoShortRecords(t *testing.T) {
+	a, b := net.Pipe()
+	rc := &recordConn{Conn: a}
+	l := New(rc, nil, Options{Role: Server, Planner: shape.NewPlanner(testProfile()), Limiter: &onePerNap{}})
+	l.lowat = true
+	l.sock.Store(&sockState{cwnd: 600 * 1448, rtt: 30 * time.Millisecond, pacing: 6.25e6})
+	far := &farEnd{t: t, conn: b, done: make(chan struct{})}
+	go far.read()
+	t.Cleanup(func() { l.Close(); b.Close(); <-far.done })
+	if err := l.Start(nil); err != nil {
+		t.Fatal(err)
+	}
+	waitWrites(t, rc, 1)
+	pkts := numbered(200, fullSize)
+	queuePackets(l, pkts)
+	samePackets(t, far.packets(200), pkts)
+	drained(t, l, rc)
+	short := 0
+	for _, s := range rc.sizes()[1:] {
+		if s < fullFrame {
+			short++
+		}
+	}
+	if short > 5 {
+		t.Fatalf("%d of %d records are shorter than a packet: %v", short, len(rc.sizes())-1, rc.sizes()[1:])
 	}
 }
 

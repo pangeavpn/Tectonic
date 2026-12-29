@@ -122,6 +122,7 @@ The other, a slow cable line, comes closer: 150 Mbit/s, 15 ms, a queue of 17 ms 
 batches 4 to 18 ms apart, for a client that takes it for 200 Mbit/s. There Tectonic got 91% of WireGuard, and
 3% more once the client's windows fitted the line, which is what the recordings had led to expect. It loses
 slightly more than they did (2.1% against 1.3–1.9%), and it is a guess at the cause, not a measurement of it.
+`BENCH_NO_BOUND=1` has the node leave out its bound on what a session has on its way.
 
 ## Reading the numbers
 

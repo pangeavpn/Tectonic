@@ -275,8 +275,9 @@ type Limiter interface {
 	// last reported.
 	Report(now time.Time, p Progress)
 	// Wait is how long the lane must hold its next DATA. Control frames
-	// and small packets do not wait.
-	Wait(now time.Time) time.Duration
+	// and small packets do not wait. empty says that the lane's connection
+	// has nothing on its way.
+	Wait(now time.Time, empty bool) time.Duration
 	// Wrote notes n bytes of records carrying DATA written.
 	Wrote(now time.Time, n int)
 }
@@ -292,6 +293,17 @@ type Progress struct {
 	// the least the connection has seen: a queue on the path.
 	RTT    time.Duration
 	Queued bool
+	// MinRTT is the least round trip the connection has seen.
+	MinRTT time.Duration
+	// Since is how long before this the connection was last read, and so the time in which what Delivered
+	// counts was delivered.
+	Since time.Duration
+	// Lanes is one in a lane's first report, less one in its last, and zero in between.
+	Lanes int
+	// Outstanding is by how many bytes what the connection holds, on its way or not sent yet, has
+	// changed since the last report. A lane that delivers little counts for less than it holds, and one
+	// that ends takes back all it had reported.
+	Outstanding int64
 }
 
 // Options configure a lane.
@@ -434,10 +446,19 @@ type Lane struct {
 	limSent      uint64
 	limResent    uint64
 	limDelivered uint32
+	limInit      bool
+	limOut       int64 // what Progress.Outstanding has added up to
+	limIn        bool  // the lane has reported
+	limLeft      bool  // the lane has ended and reports no more
 	limSegsSent  uint32
 	limBytes     float64 // of the last limSegs segments sent
 	limSegs      float64
-	limInit      bool
+	limIdle      bool          // the connection held nothing at the last reading
+	limHeld      float64       // what it held then
+	limFrom      time.Time     // when the stretch being measured began (see counts)
+	limGot       float64       // what it has delivered
+	limRates     [3]float64    // what the last stretches delivered a second
+	limRead      time.Time     // the last reading
 	confirmedA   atomic.Uint64 // mirrors confirmed, for ETA
 	// tracked counts the bytes written in records that carry DATA or a
 	// PING. It is what PINGs mark positions in and PONGs confirm; records
@@ -1268,6 +1289,7 @@ func (l *Lane) finish(err error) {
 	l.doneOnce.Do(func() {
 		l.err = err
 		close(l.done)
+		l.leaveLimit()
 		if l.raw != nil {
 			// Closed first, so that TLS has nowhere to send close_notify.
 			l.raw.Close()
@@ -1484,10 +1506,12 @@ func (l *Lane) writeLoop() error {
 	more := false
 	// tail is set when the last record, a bulk one, ended inside its last
 	// packet on purpose (see shape.Planner.Cut). The rest of that packet,
-	// in carry, goes in the next record without waiting on the window,
-	// the session's send limit or the pacer. Those hold back packets not
-	// yet begun; one begun and left half sent would wait where its queue
-	// no longer shows it. frame holds that packet while it is divided.
+	// in carry, goes in the next record without waiting on the window or
+	// the pacer. Those hold back packets not yet begun; one begun and left
+	// half sent would wait where its queue no longer shows it. It does wait
+	// on the session's send limit, which can hold a lane after every record:
+	// half of them would be the end of a packet by itself. frame holds that
+	// packet while it is divided.
 	tail := false
 	var frame []byte
 	for {
@@ -1565,7 +1589,11 @@ func (l *Lane) writeLoop() error {
 		held, paced := false, false
 		var wait time.Duration
 		if l.limit != nil && !l.closing && len(l.data) > 0 {
-			wait = min(l.limit.Wait(now), limitNap)
+			if wait = l.limit.Wait(now, l.sock.Load().empty()); wait > 0 && l.lowat {
+				// What has been acknowledged meanwhile may have made room.
+				wait = l.limit.Wait(now, l.kernel(now).empty())
+			}
+			wait = min(wait, limitNap)
 			held = wait > 0
 		}
 		if l.full.Load() && !gated && !l.closing && len(l.data) > 0 {
@@ -1581,7 +1609,7 @@ func (l *Lane) writeLoop() error {
 		barred := gated || held || paced
 		cover := gated && l.needCoverPing()
 		l.napping = barred
-		if barred && !tail && !cover && len(l.ctrl) == 0 && len(l.small) == 0 {
+		if barred && (held || !tail) && !cover && len(l.ctrl) == 0 && len(l.small) == 0 {
 			if !l.sleep(timer, wait) {
 				return nil
 			}

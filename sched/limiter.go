@@ -133,12 +133,16 @@ const (
 // value is ready to use. It is safe for concurrent use.
 type Limiter struct {
 	// Log, if set, is told when the limit comes on, eases, stands down
-	// and goes off.
+	// and goes off, and what each opening of the bound showed.
 	Log func(msg string, args ...any)
 	// Latency holds down the path's queue, not only its losses: a queue alone brings the limit on and
 	// down, at a few percent of throughput. Gaming mode sets it. Set it before the first Report.
 	Latency bool
+	// Bound also holds down how much the session has on its way (see bound). The node sets it, whose lanes
+	// run BBR. Set it before the first Report.
+	Bound bool
 
+	bound  bound
 	on     atomic.Bool // a rate is in force
 	capped atomic.Bool // the path caps each connection: see SetCapped
 	mu     sync.Mutex
@@ -167,6 +171,12 @@ type LimiterStats struct {
 	On        uint64  // how many times the limit came on
 	Eased     uint64  // how many times it came down to what the path delivered
 	StoodDown uint64  // how many times it gave up on a path it did not fit
+	// Bound is the most the session may have on its way now, in bytes, or zero if there is no bound.
+	// Widened is how many times that turned out to be too little, and Rested how many times in a row the
+	// bound has stood down because more didn't help either.
+	Bound   int64
+	Widened uint64
+	Rested  int
 }
 
 var _ lane.Limiter = (*Limiter)(nil)
@@ -182,6 +192,10 @@ func (g *Limiter) Report(now time.Time, p lane.Progress) {
 		g.queued += float64(p.Sent)
 	}
 	g.rtt = max(g.rtt, p.RTT)
+	if g.Bound {
+		g.bound.log = g.Log
+		g.bound.report(now, p)
+	}
 	g.roll(now)
 	g.mu.Unlock()
 }
@@ -190,8 +204,12 @@ func (g *Limiter) Report(now time.Time, p lane.Progress) {
 // one path, so on such a path it holds the session to what its capped lanes deliver: it stands down.
 func (g *Limiter) SetCapped(capped bool) { g.capped.Store(capped) }
 
-// Wait returns how long a lane must hold its next DATA.
-func (g *Limiter) Wait(now time.Time) time.Duration {
+// Wait returns how long a lane must hold its next DATA. empty is whether the lane's connection has nothing on
+// its way: the bound never holds such a lane, which would hear of no room until another lane made some.
+func (g *Limiter) Wait(now time.Time, empty bool) time.Duration {
+	if !empty && g.bound.full() {
+		return boundNap
+	}
 	if !g.on.Load() {
 		return 0
 	}
@@ -227,6 +245,7 @@ func (g *Limiter) Stats() LimiterStats {
 	defer g.mu.Unlock()
 	s := g.stats
 	s.Rate = g.rate
+	s.Bound, s.Widened, s.Rested = g.bound.most.Load(), g.bound.widened, g.bound.rested
 	return s
 }
 

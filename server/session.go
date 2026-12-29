@@ -171,6 +171,7 @@ func (s *Server) attach(h wire.Hello) (*session, error) {
 	ss.joined.Store(time.Now().UnixNano())
 	ss.sched.Redundant = h.Redundant()
 	ss.limit.Latency = h.Redundant()
+	ss.limit.Bound = !s.cfg.NoBound
 	toWG := newWGWriter(udp)
 	ss.reseq = sched.NewResequencer(toWG.put)
 	ss.reseq.Flush = toWG.flush

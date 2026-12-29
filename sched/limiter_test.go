@@ -89,7 +89,7 @@ func TestLatencyLimiterHoldsTheQueueDownWithoutLoss(t *testing.T) {
 func TestLimiterIsOffUntilThePathIsOverloaded(t *testing.T) {
 	var g Limiter
 	now := time.Now()
-	if g.Wait(now) != 0 {
+	if g.Wait(now, false) != 0 {
 		t.Fatal("a new limiter holds DATA back")
 	}
 	now = feed(&g, now, 0, 0, false)
@@ -116,7 +116,7 @@ func TestLimiterIsOffUntilThePathIsOverloaded(t *testing.T) {
 		now = feed(&g, now, 1.3*pathRate, 0.25, true)
 		now = feed(&g, now, 0.7*pathRate, 0, true)
 	}
-	if st := g.Stats(); st.Rate != 0 || st.On != 0 || g.Wait(now) != 0 {
+	if st := g.Stats(); st.Rate != 0 || st.On != 0 || g.Wait(now, false) != 0 {
 		t.Fatalf("the limit came on: %+v", st)
 	}
 }
@@ -133,30 +133,30 @@ func TestLimiterHoldsTheSessionToWhatThePathDelivers(t *testing.T) {
 		t.Fatalf("rate %.0f after an overload on a %.0f path, want about %.0f", st.Rate, pathRate, want)
 	}
 	// A burst goes at once; after it the session is spaced out at the rate.
-	if w := g.Wait(now); w != 0 {
+	if w := g.Wait(now, false); w != 0 {
 		t.Fatalf("the first record waits %v", w)
 	}
 	wrote := 0
-	for g.Wait(now) == 0 {
+	for g.Wait(now, false) == 0 {
 		g.Wrote(now, 16<<10)
 		wrote += 16 << 10
 	}
 	if burst := float64(wrote); burst > st.Rate*0.02 {
 		t.Fatalf("%d bytes went at once, more than 20 ms at the rate", wrote)
 	}
-	w := g.Wait(now)
+	w := g.Wait(now, false)
 	if w <= 0 || w > 10*time.Millisecond {
 		t.Fatalf("after the burst the next record waits %v", w)
 	}
 	// Later it may write again, and over a second it gets about the rate.
-	if g.Wait(now.Add(w)) != 0 {
+	if g.Wait(now.Add(w), false) != 0 {
 		t.Fatal("the wait the limiter gave was not enough")
 	}
 	var g2 Limiter
 	now = overload(t, &g2, time.Now())
 	rate, total := g2.Stats().Rate, 0
 	for end := now.Add(stretch / 2); now.Before(end); now = now.Add(100 * time.Microsecond) {
-		if g2.Wait(now) == 0 {
+		if g2.Wait(now, false) == 0 {
 			g2.Wrote(now, 4<<10)
 			total += 4 << 10
 		}
@@ -250,13 +250,13 @@ func TestLimiterGoesWhenTheSessionDoesNotNeedIt(t *testing.T) {
 		g.Wrote(now, int(0.2*rate*stretch.Seconds()))
 		now = feed(&g, now, 0.2*rate, 0, false)
 	}
-	if st := g.Stats(); st.Rate != 0 || g.Wait(now) != 0 {
+	if st := g.Stats(); st.Rate != 0 || g.Wait(now, false) != 0 {
 		t.Fatalf("the limit stayed on an idle session: %+v", st)
 	}
 	// A session whose lanes have gone quiet altogether reports nothing;
 	// the limit goes the next time anyone asks.
 	now = overload(t, &g, now)
-	if g.Wait(now.Add(time.Minute)) != 0 || g.Stats().Rate != 0 {
+	if g.Wait(now.Add(time.Minute), false) != 0 || g.Stats().Rate != 0 {
 		t.Fatal("the limit outlived a minute of silence")
 	}
 }
