@@ -82,6 +82,19 @@ type GilbertElliott struct {
 	LossBad    float64 // loss probability while in the bad state
 }
 
+// CrossTraffic is what the rest of a shared line sends through the same queue: datagrams that slow down
+// for nothing, at a rate drawn anew every so often. The draws are exponential, so most stretches are
+// quiet and a few take a large part of the line, which is what makes a queue that was only half full
+// overflow.
+type CrossTraffic struct {
+	Mean  int64         // bits a second, on average before Peak cuts it
+	Peak  int64         // the most a draw can be
+	Every time.Duration // how long one draw lasts, on average
+	// Flows is how many downloads run beside it for as long as the path stands: Linux TCP connections with
+	// the default congestion control, which take what they can get and back off when the queue drops.
+	Flows int
+}
+
 // Config describes the simulated path. Every setting applies to each
 // direction independently; the zero value is an ideal link with no delay.
 type Config struct {
@@ -105,6 +118,9 @@ type Config struct {
 	// bandwidth-delay product (Bandwidth·RTT/8), but at least MinQueueBytes.
 	// It has no effect when Bandwidth is zero.
 	QueueBytes int
+	// Cross, if set, is other people's traffic in the bottleneck's queue towards the client. Only the
+	// kernel path has it.
+	Cross *CrossTraffic
 	// Seed seeds the loss and jitter generators. The same seed gives each
 	// direction the same sequence of loss decisions.
 	Seed int64
@@ -203,6 +219,8 @@ func (c *Config) validate() error {
 		return errors.New("link: negative Bandwidth")
 	case c.RTT < 0:
 		return errors.New("link: negative RTT")
+	case c.Cross != nil:
+		return errors.New("link: Cross needs the kernel path")
 	case c.Jitter < 0:
 		return errors.New("link: negative Jitter")
 	case c.PerConnRate < 0:

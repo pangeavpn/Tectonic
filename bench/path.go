@@ -182,6 +182,40 @@ func logSockets(o opts, e *env) {
 	o.logf("%s: node sockets:\n%s", e.tr, kernel.SS(true, port))
 }
 
+// traceNode appends to the file BENCH_NODE_TRACE names, ten times a second, what the node's kernel says
+// about the lanes: a line "T <unix time> <payload bytes so far> 0" and then one per lane, the peer's
+// address first. A real node is recorded in the same form, with its WireGuard interface's counter, so one
+// script reads both.
+func traceNode(ctx context.Context, e *env, t *transfer) {
+	name := os.Getenv("BENCH_NODE_TRACE")
+	if name == "" || kernel == nil || e.tr != tTectonic {
+		return
+	}
+	f, err := os.OpenFile(name, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	go func() {
+		defer f.Close()
+		tick := time.NewTicker(100 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+			fmt.Fprintf(f, "T %.6f %d 0\n", float64(time.Now().UnixMicro())/1e6, t.bytes.Load())
+			lines := strings.Split(kernel.SS(true, tectonicPort), "\n")
+			for i := 0; i+1 < len(lines); i += 2 {
+				if at := strings.Fields(lines[i]); len(at) >= 4 {
+					fmt.Fprintf(f, "%s %s\n", at[3], strings.TrimSpace(lines[i+1]))
+				}
+			}
+		}
+	}()
+}
+
 // traceTransfer logs how a download is going at every BENCH_TRACE interval
 // (a duration such as 250ms), and returns the function that stops it. Each
 // line has the rate over the interval; on the kernel path, what the kernel

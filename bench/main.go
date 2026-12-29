@@ -34,6 +34,7 @@ func main() {
 	only := flag.String("transports", "", "comma-separated transports to include (default all)")
 	quick := flag.Bool("quick", false, "shorter measurements")
 	dur := flag.Duration("duration", 10*time.Second, "length of each throughput measurement")
+	noRef := flag.Bool("no-reference", false, "leave out the WireGuard run that -transports tectonic adds")
 	verbose := flag.Bool("v", false, "log progress")
 	list := flag.Bool("list", false, "list scenarios and exit")
 	flag.BoolVar(&innerRACK, "inner-rack", false, "use RACK loss detection in the TCP inside the tunnel (gVisor's can stall on RTOs)")
@@ -95,7 +96,9 @@ func main() {
 			want[transport(t)] = true
 		}
 	}
-	o.selected = func(t transport) bool { return len(want) == 0 || want[t] || t == tWireGuard && want[tTectonic] }
+	o.selected = func(t transport) bool {
+		return len(want) == 0 || want[t] || t == tWireGuard && want[tTectonic] && !*noRef
+	}
 
 	ctx := context.Background()
 	fmt.Printf("# Tectonic benchmarks\n\n%s, %s/%s, GOMAXPROCS=%d, %s per measurement\n\n%s\n\n",

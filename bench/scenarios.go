@@ -9,6 +9,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -163,6 +164,9 @@ func measureBulk(ctx context.Context, o opts, tr transport, lc link.Config) bulk
 	}
 	defer t.Stop()
 	defer traceTransfer(ctx, o, e, t)()
+	traced, untrace := context.WithCancel(ctx)
+	defer untrace()
+	traceNode(traced, e, t)
 	time.Sleep(o.warm)
 	b0, l0 := t.bytes.Load(), linkBytes(e.P)
 	u0, d0 := e.P.stats()
@@ -170,7 +174,14 @@ func measureBulk(ctx context.Context, o opts, tr transport, lc link.Config) bulk
 	if e.conn != nil {
 		r0.records = e.conn.Stats().Records
 	}
+	x0, xt := uint64(0), time.Now()
+	if kernel != nil {
+		x0 = kernel.Crossed()
+	}
 	bps := t.rate(ctx, o.dur)
+	if kernel != nil && lc.Cross != nil && lc.Cross.Flows > 0 {
+		o.logf("%s: the neighbours' downloads got %s", tr, mbps(float64(kernel.Crossed()-x0)*8/time.Since(xt).Seconds()))
+	}
 	db, dl := t.bytes.Load()-b0, linkBytes(e.P)-l0
 	u1, d1 := e.P.stats()
 	if db > 0 {
@@ -627,20 +638,45 @@ func readFull(c net.Conn, b []byte) (int, error) {
 
 // --- Realistic paths (not a §13 target) ---
 
+type namedPath struct {
+	name string
+	lc   link.Config
+}
+
 // realPaths are paths users actually have, beyond the clean 100 Mbit/s,
 // 50 ms reference. Figures are typical rather than measured: a nearby node
 // on fibre; a node on another continent; LTE, whose loss comes in bursts
 // (handovers, fades); and an international path into a censored network at
 // a busy hour, where 1–3% loss over 200 ms is common.
-var realPaths = []struct {
-	name string
-	lc   link.Config
-}{
+var realPaths = []namedPath{
 	{"Nearby node on fibre (200 Mbit/s, 15 ms)", link.Config{Bandwidth: 200e6, RTT: 15 * time.Millisecond}},
 	{"Another continent (50 Mbit/s, 150 ms, 0.1% loss)", link.Config{Bandwidth: 50e6, RTT: 150 * time.Millisecond, Loss: 0.001, Seed: 11}},
 	{"LTE (30 Mbit/s, 70 ms, bursty loss averaging 0.4%)", link.Config{Bandwidth: 30e6, RTT: 70 * time.Millisecond, Seed: 13,
 		Burst: &link.GilbertElliott{PGoodToBad: 0.003, PBadToGood: 0.2, LossBad: 0.3}}},
 	{"Lossy international (20 Mbit/s, 200 ms, 2% loss)", link.Config{Bandwidth: 20e6, RTT: 200 * time.Millisecond, Loss: 0.02, Seed: 17}},
+}
+
+// eveningPath is a cable line at its busy hour: the neighbours' traffic shares a queue of 25 ms, and what
+// is lost is what overflows it. It is modelled on recordings of a node's connections to such a line of 280
+// Mbit/s, at 200 so that one machine can run both ends, and needs the kernel path. BENCH_EVENING, as
+// "line,mean,peak" in Mbit/s, "every,queue" in milliseconds and a number of downloads, sets another one.
+func eveningPath() link.Config {
+	line, mean, peak, every, queue, flows := 200.0, 55.0, 85.0, 100.0, 30.0, 0
+	fmt.Sscanf(os.Getenv("BENCH_EVENING"), "%f,%f,%f,%f,%f,%d", &line, &mean, &peak, &every, &queue, &flows)
+	c := link.Config{Bandwidth: int64(line * 1e6), RTT: 14500 * time.Microsecond, Seed: benchSeed(19),
+		QueueBytes: int(line * 1e6 / 8 * queue / 1e3)}
+	if mean > 0 || flows > 0 {
+		c.Cross = &link.CrossTraffic{Mean: int64(mean * 1e6), Peak: int64(peak * 1e6), Every: time.Duration(every * 1e6), Flows: flows}
+	}
+	return c
+}
+
+// benchSeed is BENCH_SEED, or def without it: another seed is another evening.
+func benchSeed(def int64) int64 {
+	if n, err := strconv.ParseInt(os.Getenv("BENCH_SEED"), 10, 64); err == nil {
+		return n
+	}
+	return def
 }
 
 // pathsRe limits the paths scenario to the paths whose names match
@@ -649,7 +685,11 @@ var pathsRe = regexp.MustCompile(os.Getenv("BENCH_PATHS"))
 
 func scPaths(ctx context.Context, o opts) []row {
 	var rows []row
-	for _, p := range realPaths {
+	paths := realPaths
+	if kernel != nil {
+		paths = append(paths[:len(paths):len(paths)], namedPath{"Cable line in the evening (200 Mbit/s, 15 ms, shared)", eveningPath()})
+	}
+	for _, p := range paths {
 		if !pathsRe.MatchString(p.name) {
 			continue
 		}

@@ -256,3 +256,30 @@ func TestTUN(t *testing.T) {
 	}
 	tp.WaitGone(time.Second)
 }
+
+func TestCrossTrafficSharesTheLine(t *testing.T) {
+	const line = 50e6
+	cross := &link.CrossTraffic{Mean: 10e6, Peak: 20e6, Every: 20 * time.Millisecond, Flows: 1}
+	tp := setup(t, link.Config{Bandwidth: line, RTT: 10 * time.Millisecond, Seed: 1, Cross: cross})
+	rate := func() (downloads, all float64) {
+		x0 := tp.Crossed()
+		_, d0 := tp.Stats()
+		start := time.Now()
+		time.Sleep(time.Second)
+		_, d1 := tp.Stats()
+		secs := time.Since(start).Seconds()
+		return float64(tp.Crossed()-x0) * 8 / secs, float64(d1.Bytes-d0.Bytes) * 8 / secs
+	}
+	time.Sleep(500 * time.Millisecond) // slow start
+	// The download takes what the datagrams leave, and both go through the bottleneck.
+	downloads, all := rate()
+	if downloads < 0.4*line || downloads > 0.95*line || all < 0.8*line || all < downloads+0.05*line {
+		t.Errorf("neighbours' downloads got %.1f Mbit/s of %.1f on a line of %.0f", downloads/1e6, all/1e6, line/1e6)
+	}
+	// It ends with the configuration that asked for it.
+	setup(t, link.Config{Bandwidth: line, RTT: 10 * time.Millisecond})
+	time.Sleep(100 * time.Millisecond)
+	if downloads, all := rate(); downloads > 0 || all > 0.01*line {
+		t.Errorf("cross traffic goes on without being asked for: %.1f and %.1f Mbit/s", downloads/1e6, all/1e6)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -185,6 +187,9 @@ type Topology struct {
 	mu   sync.Mutex
 	cfg  link.Config
 	base [2]devCounters // up, down at the last Configure
+
+	stopCross func() // ends the cross traffic, if there is any
+	crossed   atomic.Uint64
 }
 
 // New builds the topology. The process must be the one Reexec started.
@@ -255,6 +260,13 @@ func New() (*Topology, error) {
 	// Linux caches ssthresh and RTT per destination; each measurement must
 	// start from a cold connection as it would on a fresh path.
 	for _, n := range []*netNS{t.srv, t.cli} {
+		// BENCH_RMEM is the client's tcp_rmem maximum, in bytes: twice the window a connection can offer.
+		if v := os.Getenv("BENCH_RMEM"); v != "" && n == t.cli {
+			if err := n.sysctl("net.ipv4.tcp_rmem", "4096 131072 "+v); err != nil {
+				t.Close()
+				return nil, err
+			}
+		}
 		if err := n.sysctl("net.ipv4.tcp_no_metrics_save", "1"); err != nil {
 			t.Close()
 			return nil, err
@@ -266,6 +278,9 @@ func New() (*Topology, error) {
 // Close tears the topology down. The namespaces, and with them every
 // interface and socket in them, go when the last reference does.
 func (t *Topology) Close() {
+	if t.stopCross != nil {
+		t.stopCross()
+	}
 	for _, n := range []*netNS{t.cli, t.rtr, t.srv} {
 		if n != nil {
 			n.f.Close()
@@ -307,6 +322,17 @@ func (t *Topology) Configure(cfg link.Config) error {
 			}
 		}
 	}
+	if t.stopCross != nil {
+		t.stopCross()
+		t.stopCross = nil
+	}
+	if cfg.Cross != nil {
+		stop, err := t.startCross(*cfg.Cross, cfg.Seed)
+		if err != nil {
+			return err
+		}
+		t.stopCross = stop
+	}
 	up, down, err := t.counters()
 	if err != nil {
 		return err
@@ -315,6 +341,101 @@ func (t *Topology) Configure(cfg link.Config) error {
 	t.cfg, t.base = cfg, [2]devCounters{up, down}
 	t.mu.Unlock()
 	return nil
+}
+
+// startCross sends c from the server to the client until the returned function is called. The client's
+// socket is never read: the kernel drops what doesn't fit in it, after the bottleneck has carried it.
+func (t *Topology) startCross(c link.CrossTraffic, seed int64) (stop func(), err error) {
+	const port, size = 9, 1400
+	sink, err := t.Client().ListenUDP(port)
+	if err != nil {
+		return nil, err
+	}
+	out, err := t.Server().DialUDP(netip.AddrPortFrom(ClientAddr, port))
+	if err != nil {
+		sink.Close()
+		return nil, err
+	}
+	var flows []net.Conn
+	closeAll := func() {
+		for _, f := range flows {
+			f.Close()
+		}
+		out.Close()
+		sink.Close()
+	}
+	if c.Flows > 0 {
+		// Not Server's listener, which would give them the node's congestion control.
+		ln, err := (&Host{ns: t.srv, addr: ServerAddr}).ListenTCP(port)
+		if err != nil {
+			closeAll()
+			return nil, err
+		}
+		defer ln.Close()
+		for range c.Flows {
+			from, err := t.Client().DialTCP(context.Background(), netip.AddrPortFrom(ServerAddr, port))
+			if err != nil {
+				closeAll()
+				return nil, err
+			}
+			flows = append(flows, from)
+			to, err := ln.Accept()
+			if err != nil {
+				closeAll()
+				return nil, err
+			}
+			flows = append(flows, to)
+			go func() {
+				for buf := make([]byte, 64<<10); ; {
+					if _, err := to.Write(buf); err != nil {
+						return
+					}
+				}
+			}()
+			go func() {
+				for buf := make([]byte, 64<<10); ; {
+					n, err := from.Read(buf)
+					t.crossed.Add(uint64(n))
+					if err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}
+	done, gone := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(gone)
+		rnd := rand.New(rand.NewPCG(uint64(seed), 1))
+		tick := time.NewTicker(time.Millisecond)
+		defer tick.Stop()
+		buf := make([]byte, size)
+		var rate, owed float64 // bytes a second, bytes
+		last := time.Now()
+		until := last
+		for {
+			select {
+			case <-done:
+				return
+			case <-tick.C:
+			}
+			now := time.Now()
+			if now.After(until) {
+				rate = min(rnd.ExpFloat64()*float64(c.Mean), float64(c.Peak)) / 8
+				until = now.Add(time.Duration(rnd.ExpFloat64() * float64(c.Every)))
+			}
+			// A tick that comes late is made up for, but not a long stop of the whole process.
+			owed += rate * min(now.Sub(last), 10*time.Millisecond).Seconds()
+			for last = now; owed >= size; owed -= size {
+				out.Write(buf)
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		<-gone
+		closeAll()
+	}, nil
 }
 
 // qdiscs is the tc commands that impose cfg on one egress interface.
@@ -415,6 +536,9 @@ func (t *Topology) qdiscDrops(dev string) (map[string]uint64, error) {
 	}
 	return m, nil
 }
+
+// Crossed is how many bytes the cross traffic's downloads have received, over every configuration so far.
+func (t *Topology) Crossed() uint64 { return t.crossed.Load() }
 
 // Stats reports what the path delivered since the last Configure, in each
 // direction (up is client→server), as bench/link counts it: IP bytes, and

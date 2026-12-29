@@ -311,6 +311,9 @@ func startTectonic(ctx context.Context, L path, listen uint16, wgAddr string, op
 		// cover and the slowest where lanes earn their keep.
 		Lanes:     baseLanes(),
 		Redundant: os.Getenv("BENCH_REDUNDANT") == "1",
+		// BENCH_RECEIVE_RATE, in Mbit/s, is a client that knows its line. The kernel lets it set its
+		// windows only as real root, so BENCH_RMEM stands in for that here.
+		ReceiveRate: benchReceiveRate(),
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 			if addr == deadNode || takeHang() {
 				<-ctx.Done()
@@ -341,6 +344,11 @@ func benchLogger() *slog.Logger {
 		return slog.New(slog.DiscardHandler)
 	}
 	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+}
+
+func benchReceiveRate() float64 {
+	m, _ := strconv.ParseFloat(os.Getenv("BENCH_RECEIVE_RATE"), 64)
+	return m * 1e6 / 8
 }
 
 // innerRACK selects RACK loss detection for the TCP inside the tunnel.
@@ -384,6 +392,15 @@ func startDownload(ctx context.Context, e *env) (*transfer, error) {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	t := &transfer{stop: cancel, done: make(chan struct{}), started: time.Now()}
+	// BENCH_STREAMS downloads run at once; the first is the one that gaps and errors are taken from.
+	streams, _ := strconv.Atoi(os.Getenv("BENCH_STREAMS"))
+	for range streams - 1 {
+		if err := t.extraStream(ctx, e, ln); err != nil {
+			cancel()
+			ln.Close()
+			return nil, err
+		}
+	}
 	go func() {
 		c, err := ln.Accept()
 		ln.Close()
@@ -432,6 +449,37 @@ func startDownload(ctx context.Context, e *env) (*transfer, error) {
 		}
 	}()
 	return t, nil
+}
+
+// extraStream adds a download whose bytes count too, ended by ctx.
+func (t *transfer) extraStream(ctx context.Context, e *env, ln net.Listener) error {
+	c, err := e.cli.dialTCP(ctx, netip.AddrPortFrom(e.srvAddr, bulkPort))
+	if err != nil {
+		return err
+	}
+	s, err := ln.Accept()
+	if err != nil {
+		c.Close()
+		return err
+	}
+	context.AfterFunc(ctx, func() { c.Close(); s.Close() })
+	go func() {
+		for buf := make([]byte, 64<<10); ; {
+			if _, err := s.Write(buf); err != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		for buf := make([]byte, 64<<10); ; {
+			n, err := c.Read(buf)
+			t.bytes.Add(int64(n))
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return nil
 }
 
 // Stop ends the transfer and waits for it.

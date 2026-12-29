@@ -109,6 +109,15 @@ builds by running them in turn, several times each.
 | `interactive` | Overhead ≤ 15% during interactive use | Browsing-like exchanges (300-byte requests, 2–42 KB replies, 0.1–0.5 s pauses); link bytes per payload byte relative to WireGuard over UDP. |
 | `paths` | (none: for comparison) | The bulk download on four typical paths: a nearby node on fibre (200 Mbit/s, 15 ms), another continent (50 Mbit/s, 150 ms, 0.1% loss), LTE (30 Mbit/s, 70 ms, bursty loss averaging 0.4%) and a lossy international path (20 Mbit/s, 200 ms, 2% loss). |
 
+On the kernel path `paths` has a fifth: a cable line at its busy hour (200 Mbit/s, 15 ms), whose queue
+the neighbours' traffic shares. It is fitted to a node's connections recorded on such a line of 280
+Mbit/s: what the lanes lose, in what bursts, and their round trips. `BENCH_EVENING` sets another one, as
+`line,mean,peak,every,queue,downloads`: rates in Mbit/s, times in ms, and how many ordinary downloads the
+neighbours run beside their datagrams. `BENCH_SEED` draws another evening.
+
+**It does not reproduce how much slower than the bare line a tunnel was in those recordings.** There
+Tectonic got 74–82% of what plain downloads did, and here it gets 97% of WireGuard.
+
 ## Reading the numbers
 
 - **Everything runs in one process,** TCP stacks included, so the numbers
@@ -161,6 +170,11 @@ it is being made to retransmit. For example:
 BENCH_TRACE=250ms BENCH_PATHS=continent go run . -kernel -server-cc bbr \
   -run '^paths$' -transports tectonic -v
 ```
+
+`BENCH_STREAMS=n` runs that many downloads at once. `BENCH_NODE_TRACE=file` records what the node's kernel
+says about each lane ten times a second (`ss -ti`), in the form a real node is recorded in.
+`BENCH_RECEIVE_RATE`, in Mbit/s, is `Config.ReceiveRate`; a user namespace may not set the windows that
+asks for, so `BENCH_RMEM` sets the client's `tcp_rmem` maximum in their place, twice the window in bytes.
 
 ## Results
 

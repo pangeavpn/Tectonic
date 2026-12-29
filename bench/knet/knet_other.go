@@ -27,6 +27,7 @@ func New() (*Topology, error)                                     { return nil, 
 func (t *Topology) Close()                                        {}
 func (t *Topology) Configure(link.Config) error                   { return errUnsupported }
 func (t *Topology) Stats() (up, down link.DirStats)               { return }
+func (t *Topology) Crossed() uint64                               { return 0 }
 func (t *Topology) TCPFlows(uint16) ([]link.Flow, error)          { return nil, errUnsupported }
 func (t *Topology) ResetFlow(link.Flow) error                     { return errUnsupported }
 func (t *Topology) BlackholeFlow(link.Flow) error                 { return errUnsupported }
