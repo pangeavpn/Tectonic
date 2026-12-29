@@ -109,14 +109,19 @@ builds by running them in turn, several times each.
 | `interactive` | Overhead ≤ 15% during interactive use | Browsing-like exchanges (300-byte requests, 2–42 KB replies, 0.1–0.5 s pauses); link bytes per payload byte relative to WireGuard over UDP. |
 | `paths` | (none: for comparison) | The bulk download on four typical paths: a nearby node on fibre (200 Mbit/s, 15 ms), another continent (50 Mbit/s, 150 ms, 0.1% loss), LTE (30 Mbit/s, 70 ms, bursty loss averaging 0.4%) and a lossy international path (20 Mbit/s, 200 ms, 2% loss). |
 
-On the kernel path `paths` has a fifth: a cable line at its busy hour (200 Mbit/s, 15 ms), whose queue
+On the kernel path `paths` has two more. One is a cable line at its busy hour (200 Mbit/s, 15 ms), whose queue
 the neighbours' traffic shares. It is fitted to a node's connections recorded on such a line of 280
 Mbit/s: what the lanes lose, in what bursts, and their round trips. `BENCH_EVENING` sets another one, as
 `line,mean,peak,every,queue,downloads`: rates in Mbit/s, times in ms, and how many ordinary downloads the
 neighbours run beside their datagrams. `BENCH_SEED` draws another evening.
 
-**It does not reproduce how much slower than the bare line a tunnel was in those recordings.** There
+**That one does not reproduce how much slower than the bare line a tunnel was in those recordings.** There
 Tectonic got 74–82% of what plain downloads did, and here it gets 97% of WireGuard.
+
+The other, a slow cable line, comes closer: 150 Mbit/s, 15 ms, a queue of 17 ms and acknowledgements in
+batches 4 to 18 ms apart, for a client that takes it for 200 Mbit/s. There Tectonic got 91% of WireGuard, and
+3% more once the client's windows fitted the line, which is what the recordings had led to expect. It loses
+slightly more than they did (2.1% against 1.3–1.9%), and it is a guess at the cause, not a measurement of it.
 
 ## Reading the numbers
 

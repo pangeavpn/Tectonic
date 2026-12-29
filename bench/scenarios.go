@@ -687,7 +687,11 @@ func scPaths(ctx context.Context, o opts) []row {
 	var rows []row
 	paths := realPaths
 	if kernel != nil {
-		paths = append(paths[:len(paths):len(paths)], namedPath{"Cable line in the evening (200 Mbit/s, 15 ms, shared)", eveningPath()})
+		paths = append(paths[:len(paths):len(paths)], namedPath{"Cable line in the evening (200 Mbit/s, 15 ms, shared)", eveningPath()},
+			// The same line with less to give, a shorter queue and acknowledgements in batches. A client
+			// that takes it for 200 Mbit/s overflows it twice a second.
+			namedPath{"Slow cable line (150 Mbit/s, 15 ms, short queue)", link.Config{Bandwidth: 150e6, RTT: 14500 * time.Microsecond,
+				QueueBytes: 318750, UpBatch: [2]time.Duration{4 * time.Millisecond, 18 * time.Millisecond}}})
 	}
 	for _, p := range paths {
 		if !pathsRe.MatchString(p.name) {

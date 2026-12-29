@@ -121,6 +121,9 @@ type Config struct {
 	// Cross, if set, is other people's traffic in the bottleneck's queue towards the client. Only the
 	// kernel path has it.
 	Cross *CrossTraffic
+	// UpBatch, if set, has what the client sends come in batches, this far apart at least and at most, as
+	// a cable modem or a radio link sends the acknowledgements of a download. Only the kernel path has it.
+	UpBatch [2]time.Duration
 	// Seed seeds the loss and jitter generators. The same seed gives each
 	// direction the same sequence of loss decisions.
 	Seed int64
@@ -221,6 +224,8 @@ func (c *Config) validate() error {
 		return errors.New("link: negative RTT")
 	case c.Cross != nil:
 		return errors.New("link: Cross needs the kernel path")
+	case c.UpBatch != [2]time.Duration{}:
+		return errors.New("link: UpBatch needs the kernel path")
 	case c.Jitter < 0:
 		return errors.New("link: negative Jitter")
 	case c.PerConnRate < 0:

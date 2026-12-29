@@ -450,6 +450,9 @@ func qdiscs(dev string, cfg link.Config) [][]string {
 	case cfg.Loss > 0:
 		netem = append(netem, "loss", "random", pct(cfg.Loss))
 	}
+	if b := cfg.UpBatch; b[1] > 0 && dev == devRouterServer {
+		netem = append(netem, "slot", b[0].String(), b[1].String())
+	}
 	if cfg.Seed != 0 {
 		netem = append(netem, "seed", strconv.FormatInt(cfg.Seed, 10))
 	}

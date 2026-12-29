@@ -283,3 +283,41 @@ func TestCrossTrafficSharesTheLine(t *testing.T) {
 		t.Errorf("cross traffic goes on without being asked for: %.1f and %.1f Mbit/s", downloads/1e6, all/1e6)
 	}
 }
+
+func TestUpBatchHoldsWhatTheClientSends(t *testing.T) {
+	tp := setup(t, link.Config{Bandwidth: 50e6, RTT: 10 * time.Millisecond, UpBatch: [2]time.Duration{20 * time.Millisecond, 25 * time.Millisecond}})
+	client, server := pair(t, tp, 1200)
+	// A byte every millisecond, and how often nothing arrived for 12.
+	gaps := func(from, to net.Conn) (n int) {
+		go func() {
+			for range 300 {
+				from.Write([]byte{1})
+				time.Sleep(time.Millisecond)
+			}
+		}()
+		buf := make([]byte, 1000)
+		last := time.Now()
+		for got := 0; got < 300; {
+			to.SetReadDeadline(time.Now().Add(2 * time.Second))
+			m, err := to.Read(buf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got > 0 && time.Since(last) > 12*time.Millisecond {
+				n++
+			}
+			got, last = got+m, time.Now()
+		}
+		return n
+	}
+	if n := gaps(client, server); n < 8 {
+		t.Errorf("%d gaps in what the client sends, want one before each batch", n)
+	}
+	if n := gaps(server, client); n > 3 {
+		t.Errorf("%d gaps in what the server sends, which nothing holds", n)
+	}
+	setup(t, link.Config{RTT: 10 * time.Millisecond})
+	if n := gaps(client, server); n > 3 {
+		t.Errorf("%d gaps once the path no longer has batches", n)
+	}
+}
