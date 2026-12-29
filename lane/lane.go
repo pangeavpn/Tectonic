@@ -434,6 +434,9 @@ type Lane struct {
 	limSent      uint64
 	limResent    uint64
 	limDelivered uint32
+	limSegsSent  uint32
+	limBytes     float64 // of the last limSegs segments sent
+	limSegs      float64
 	limInit      bool
 	confirmedA   atomic.Uint64 // mirrors confirmed, for ETA
 	// tracked counts the bytes written in records that carry DATA or a

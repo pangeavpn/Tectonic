@@ -47,6 +47,8 @@ const (
 	// smallest seen, when a quarter of that is less, for the path to count
 	// as queueing.
 	queuedMin = 5 * time.Millisecond
+	// limitSegments is over how many of the last segments sent their size is averaged.
+	limitSegments = 512
 )
 
 // sockState is what the kernel last said about a lane's connection.
@@ -233,10 +235,15 @@ func (l *Lane) progress(ti tcpInfo) (Progress, bool) {
 		p.Sent = ti.bytesSent - l.limSent
 		p.Resent = ti.bytesResent - l.limResent
 		// The kernel counts deliveries in segments, and not every segment
-		// is full: take them at the size the connection's have been.
+		// is full: take them at the size of the last few hundred sent.
+		l.limBytes += float64(p.Sent)
+		l.limSegs += float64(ti.segsSent - l.limSegsSent)
+		if l.limSegs > limitSegments {
+			l.limBytes, l.limSegs = l.limBytes/2, l.limSegs/2
+		}
 		size := ti.mss
-		if ti.segsSent > 0 {
-			size = min(size, float64(ti.bytesSent)/float64(ti.segsSent))
+		if l.limSegs > 0 {
+			size = min(size, l.limBytes/l.limSegs)
 		}
 		p.Delivered = uint64(float64(ti.delivered-l.limDelivered) * size)
 	}
@@ -244,6 +251,7 @@ func (l *Lane) progress(ti tcpInfo) (Progress, bool) {
 	// connection has seen.
 	p.Queued = ti.minRTT > 0 && ti.rtt > ti.minRTT+max(ti.minRTT/4, queuedMin)
 	l.limSent, l.limResent, l.limDelivered, l.limInit = ti.bytesSent, ti.bytesResent, ti.delivered, true
+	l.limSegsSent = ti.segsSent
 
 	// Acknowledgements keep arriving after the lane has stopped sending,
 	// so what was delivered is worth reporting by itself.

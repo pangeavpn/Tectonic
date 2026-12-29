@@ -205,3 +205,29 @@ func TestPingFloodDoesNotGrowTheControlQueue(t *testing.T) {
 			worst, worst+pongLen, shape.MaxRecord)
 	}
 }
+
+// The kernel counts deliveries in segments. A lane that has carried a game for minutes and then a download must
+// not take the download's segments for the game's.
+func TestLaneTakesDeliveriesAtTheSizeOfItsLateSegments(t *testing.T) {
+	l, _ := pipeLane(t, nil)
+	lim := &fakeLimiter{}
+	l.limit = lim
+	now := time.Now()
+	ti := tcpInfo{rtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond, cwnd: 900 * 1448, mss: 1448, bytesSent: 280, segsSent: 1, delivered: 1}
+	l.noteTCPInfo(ti, now)
+	send := func(segs uint32, size uint64) uint64 {
+		now = now.Add(10 * time.Millisecond)
+		ti.segsSent, ti.delivered, ti.bytesSent = ti.segsSent+segs, ti.delivered+segs, ti.bytesSent+uint64(segs)*size
+		l.noteTCPInfo(ti, now)
+		return lim.reports[len(lim.reports)-1].Delivered
+	}
+	for range 1000 {
+		send(11, 280)
+	}
+	for range 50 { // half a second at 50 Mbit/s
+		send(43, 1448)
+	}
+	if got, want := send(43, 1448), uint64(43*1448); got < want*9/10 || got > want {
+		t.Fatalf("%d bytes delivered in 43 full segments, want about %d", got, want)
+	}
+}
