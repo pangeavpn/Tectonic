@@ -122,8 +122,9 @@ rest for a moment instead, which costs a download less
 that off. BBR also keeps so much on its way that two connections overflow a
 home line's queue between them. With `-bound` the node holds down what a
 session has on its way
-([how](docs/design.md#when-the-lanes-overfill-a-short-queue)), which is faster
-on such a line and slower on one that somebody else downloads on too.
+([how](docs/design.md#when-the-lanes-overfill-a-short-queue)). In the lab that
+is 1 to 2% faster on such a line, and some 3% slower where somebody else
+downloads on it too, so it is off by default.
 
 On first run the node creates its default certificate (`default.crt`) and
 logs its pin. The certificate is self-signed for `localhost`;

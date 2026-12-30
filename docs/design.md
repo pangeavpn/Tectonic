@@ -248,6 +248,18 @@ So a session has a send limit of its own, shared by its lanes.
 
 - **In gaming mode it holds the queue down as well.** A queue on the path alone brings the limit on, with or without loss, and while the path queues the session writes at 90% of what it delivers, so the queue drains within a few stretches rather than sitting at the bottleneck. What a game sends skips the lanes' queues, where the rest now waits. In gaming mode, a ping inside the tunnel under a saturating download (20 Mbit/s, 50 ms) went from a p95 of 110–133 ms, 2.4× idle, to 80–98 ms, 1.9×, and the download was as fast.
 - **A client that knows its line does better, and takes over.** The limit acts on a queue once it is there, and in gaming mode it pays for a short one with a tenth of the path. A client that stays on one line, such as a router, can be told what that line delivers (`Config.ReceiveRate`). Its lanes then share one TCP receive window, what the rate fills in a round trip and 20 ms more, so the node can't have more than that on its way however many lanes there are, and their `HELLO` stands the node's limit down (flag bit 3 again). On a router in gaming mode, behind a 280 Mbit/s line whose queue holds 25 ms, that took a download from 88% to 92% of what the line carries without a tunnel, a ping beside it from 69 to 44 ms, and what the node sent again from 1100 packets a second to 25. It needs Linux and `CAP_NET_ADMIN`. The rate is a setting rather than measured, because a window worked out from what arrives also decides what arrives.
+- **Those windows open beside somebody else's download.** They end the first phase of BBR, in which it sends nearly three times what it has measured, and in which the lanes of a download otherwise mostly stay. That phase is what gives a session its place beside another download, and opening the windows later doesn't bring it back, so the client opens new lanes as well. What shows it is the rate: if for six seconds that is under four fifths of what the line is said to carry, and not growing, the client tries it. The old lanes go some five seconds after the new ones are up, and what the session gets counts from then on. If it is a twentieth more than before, the windows stay open for about two minutes, and for about four each time the next try, soon after, finds the same. If not, the line carries less than it is said to or there isn't more to download, and the windows are fitted for as long. So a client replaces its lanes once in two to five minutes more than it would anyway, at irregular times, and not for a download of a few seconds. A rate under a tenth of the line's is a call or a stream and is let be, unless the round trip shows a queue so long that the windows allow no more. For as long as a try lasts the throttle check rests, since either would take the other's gain for its own. The node's limit stays down while the windows are open, in gaming mode too: there it gives the line to the other download, as the windows did.
+
+  In the lab, on lines of 100 Mbit/s and 15 ms, in gaming mode with a game beside the download (three runs of three minutes; one or two where nobody else downloads):
+
+  | Line | Windows never fitted | Always fitted | Fitted on trial |
+  |---|---|---|---|
+  | Shared with a download, a queue of 25 ms | 58 ± 6 | 69 ± 3 | 70 ± 1 |
+  | Shared with a download, a queue of 60 ms | 63 ± 2 | 45 ± 1 | 56 ± 2 |
+  | Nobody else's download, the line at 70% | | 68.3 | 68.0 |
+  | Nobody else on it | | 88.2 | 88.1 |
+
+  Where the queue is long the trial wins back some 60% of what the windows cost, and the rest goes while it finds out, each time anew. Where it is short the gain is in the first half minute, 76 instead of 59 Mbit/s: later the throttle check has opened more lanes anyway. A ping inside the tunnel took 46 and 69 ms with the trial, 48 and 80 with windows always fitted; its slowest hundredth 89 and 147 ms against 88 and 113, since the lanes keep the long queue full again, as they do without the windows.
 
 The figures come from `TCP_INFO`, so the limit works where a lane has it and stays off elsewhere. Windows is left out on purpose: fed from `SIO_TCP_INFO`, the limit held a Windows uplink's queue in gaming mode no lower than the lanes' own pacing on `PONG`s already did.
 
@@ -257,41 +269,42 @@ BBR has up to twice as much on its way as it takes the path to hold. One connect
 
 So with `-bound` the node bounds how much a session has on its way, over all its lanes: the most it has delivered a second in the last ten seconds, times the round trip and a margin of 20 ms. A lane that finds the bound reached holds its DATA until acknowledgements make room. The bound decides what is delivered, and what is delivered decides the bound, so most of it is there to keep it from lowering itself:
 
-- **None until the rate has stopped growing,** for half a second or five round trips.
+- **None until the rate has stopped growing.** Three seconds have to bring no more than a twentieth above the three before. Beside somebody else's download a session takes some ten seconds to win its share of the line, and one that is held before that never does.
+- **It is on trial.** What the session got before the bound came on is what it has to get with it. If three seconds bring a tenth less, the bound lets go until the rate has stopped growing again. If that is a twentieth more than with the bound, the bound was the reason, and it stands down. If not, the line itself carries less, and the bound comes back. A smaller loss doesn't show that way, so it also lets go after ten seconds, then twenty, forty and eighty. A line that carries less for a moment looks the same as harm, but only once: a loss that comes more than ten seconds after the bound has it begin anew, and not stand down. It then lets go again after ten seconds at most, so a loss that is there to stay is found the second time. After ten seconds without a download the trial begins again; a rest under way runs to its end.
+- **It makes way where the queue is deep.** When the round trip is more than a quarter longer than the path and a queue of 20 ms (or half the path, where that is more), by 60 ms in all, which takes from a third of a second to a few seconds, the bound is off for half a minute. That begins again for as long as the queue stays that deep, and on a path of over 20 ms a queue as long as the path itself is allowed for by then, since a session that isn't held may fill as much on its own. The queue then belongs to somebody else's download or upload, and is too long for the lanes to overflow easily in any case. The round trip is measured against the least any lane has seen, until five minutes after the last lane that knew it: one that joined beside such a download knows only the path with its queue. An evening's cable line and a path of 150 ms never came near that in the lab, nor did a real cable line.
 - **It opens for a moment,** by a third, every two to eight seconds. If an eighth more comes through than before, twice in a row, the margin was too small and grows by half. If nothing more does, it shrinks again.
 - **It makes room for acknowledgements that come in batches,** as they do from cable modems, Wi-Fi and phones. They count as on their way until they come. A batch shows as more delivered at once than the path carries in that time, which is how BBR measures it too, and the margin is no less than an average one.
-- **It stands down on a path it doesn't fit,** where a margin of 100 ms isn't enough, or where the round trip is over 20 ms longer than the bound's own queue explains: behind an upload that fills the line, say. On the lines below that the bound fits it was never more than 5 ms. With 100 ms in place of the 20, a download on a line of 100 Mbit/s and 45 ms fell from 48 to 22 Mbit/s when the round trip grew by 110 ms. It stands down for 30 s the first time and twice as long each time after, as with the send limit.
+- **It stands down on a path it doesn't fit,** where a margin of 100 ms isn't enough. That is for 30 s the first time and twice as long each time after, as with the send limit, and the same goes for a trial that finds harm.
 - **Each lane counts for what it can have on its way.** A lane left on a dead path holds what it holds until it times out, and one that goes by the CDN ends next to the node. So a lane counts for no more than twice what it has lately delivered would need, and its round trip by how much it delivers. A lane with nothing on its way is never held.
 - **Loss doesn't move it.** A path that loses packets at random carries as much as before.
 
 It leaves lines under some 40 Mbit/s as they were, since it never goes below 256 KB. A client that knows its line (above) still gains from it: the rate it is told is the line's best, and the line carries less than that in the evening.
 
-In the lab (kernel path, downloads of 8 to 15 s with and without it in turn):
+In the lab (kernel path, downloads of 25 to 60 s with and without it in turn, three rounds each):
 
 | Line | Without | With | Difference |
 |---|---|---|---|
-| Slow cable line, 150 Mbit/s with a queue of 17 ms | 125.8 | 129.4 | +2.8% ± 0.9 |
-| The same, for a client that takes it for 200 Mbit/s | 125.0 | 129.7 | +3.7% ± 0.7 |
-| The same in gaming mode | 124.2 | 128.9 | +3.8% ± 0.7 |
-| Cable line in the evening, 200 Mbit/s, shared | 126.2 | 133.0 | +5.4% ± 1.2 |
-| 200 Mbit/s, nobody else on it | 175.0 | 178.1 | +1.7% ± 0.4 |
-| Another continent, 50 Mbit/s, 150 ms | 34.3 | 36.7 | +7% ± 6 |
-| LTE, 30 Mbit/s, 70 ms | 23.7 | 24.3 | +2.5% ± 2.5 |
-| Lossy international, 20 Mbit/s, 200 ms | 14.8 | 15.0 | +1% ± 3 |
-| 40 Mbit/s with acknowledgements 30 to 70 ms apart | 32.7 | 32.0 | −2% ± 1.3 |
+| Slow cable line, 150 Mbit/s with a queue of 17 ms | 125.7 | 128.0 | +1.8% ± 0.2 |
+| Cable line in the evening, 200 Mbit/s, shared | 132.5 | 134.3 | +1.4% ± 0.8 |
+| 200 Mbit/s, nobody else on it | 171.0 | 169.2 | −1% ± 1.1 |
+| Another continent, 50 Mbit/s, 150 ms | 33.7 | 36.1 | +7% ± 4 |
+| LTE, 30 Mbit/s, 70 ms | 23.1 | 23.0 | 0% ± 1 |
+| Lossy international, 20 Mbit/s, 200 ms | 14.1 | 13.9 | −2% ± 6 |
 
-Rates are in Mbit/s inside the tunnel, means of 3 to 20 rounds, and the ± is one standard error. What the lanes sent again fell by a tenth to two thirds on the fast lines. Under a 4 Mbit/s cap on each connection the rate for a given number of lanes is the same. It takes up to 3% more CPU time for each byte, and on the lossy line a tenth more.
+Rates are in Mbit/s inside the tunnel, and the ± is one standard error. Without the trial and the wait for the rate to stop growing the gain on the two cable lines was one and a half to four times that, and what it cost beside other downloads was far more (below). Measured then: what the lanes sent again fell by a tenth to two thirds on the fast lines, under a 4 Mbit/s cap on each connection the rate for a given number of lanes was the same, and it took up to 3% more CPU time for each byte, and on the lossy line a tenth more.
 
-The price is paid where somebody else downloads on the same line. BBR holds its own against that download, and a bounded session gives way to it. In the lab, on a line of 100 Mbit/s with one ordinary download beside the tunnel's, or an upload that begins (four pairs of 25 s, side by side):
+Where somebody else downloads on the same line, BBR holds its own against that download, and a session that is bounded for long gives way to it. That cost up to a quarter of the speed before the bound went on trial and made way for deep queues. In the lab, on a line of 100 Mbit/s with one ordinary download beside the tunnel's, or an upload that begins (35 s each, three pairs, two at 120 ms):
 
-| Line | Without | With | Difference |
-|---|---|---|---|
-| Shared with a download, a queue of 60 ms | 60.8 | 47.1 | −23% ± 5 |
-| Shared with a download, a queue of 120 ms | 46.6 | 38.5 | −18% ± 16 |
-| 45 ms, and 50 ms more once an upload begins | 51.8 | 48.2 | −7% ± 5 |
-| 45 ms, and 110 ms more once an upload begins | 38.6 | 34.5 | −10% ± 8 |
+| Line | Without | With | Difference | It was |
+|---|---|---|---|---|
+| Shared with a download, a queue of 25 ms | 72.6 | 77.3 | +7% ± 4 | |
+| Shared with a download, a queue of 30 ms | 81.6 | 76.1 | −7% ± 2 | |
+| Shared with a download, a queue of 60 ms | 73.1 | 69.7 | −5% ± 4 | −23% ± 5 |
+| Shared with a download, a queue of 120 ms | 59.8 | 55.2 | −8% ± 9 | −18% ± 16 |
+| 45 ms, and 50 ms more once an upload begins | 82.5 | 81.5 | −1% ± 1 | −7% ± 5 |
+| 45 ms, and 110 ms more once an upload begins | 75.7 | 73.7 | −3% ± 2 | −10% ± 8 |
 
-On a real home line, on an evening that turned out quiet, it made no difference: −0.2% ± 0.6 over 18 pairs. It has yet to be measured on one that is slow in the evening, which is what it is for. Until it has shown a gain there it is off unless the node is started with `-bound`.
+So a small price is left, of some 3% on average, for a gain of 1 to 2% on cable lines and perhaps more on long ones. On a real home line, on an evening that turned out quiet, an earlier form made no difference: −0.2% ± 0.6 over 18 pairs. Until it has shown a gain on a real line it is off unless the node is started with `-bound`.
 
 ### When BBR stops to take a reading
 
