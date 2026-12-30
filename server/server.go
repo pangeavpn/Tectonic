@@ -75,8 +75,8 @@ type Config struct {
 	// NoRest has lanes that run BBR leave its cuts as they come, rather than rest for a moment to be
 	// spared them (see lane.Options.NoRest).
 	NoRest bool
-	// NoBound leaves how much a session has on its way to its connections (see sched.Limiter.Bound).
-	NoBound bool
+	// Bound holds down how much a session has on its way (see sched.Limiter.Bound).
+	Bound bool
 	// ResumeWindow is how long a session outlives its last lane (60 s).
 	ResumeWindow time.Duration
 	// MaxSessionsPerKey is how many sessions one key_id holds at once (4).

@@ -255,7 +255,7 @@ The figures come from `TCP_INFO`, so the limit works where a lane has it and sta
 
 BBR has up to twice as much on its way as it takes the path to hold. One connection gets away with that on most lines. A session has two or more on the same one, and where the queue there is short, as a cable line's is, they overflow it several times a second, both at once. The send limit above lets that be: the queue holds, and under 5% is lost. But the receiver keeps everything behind each loss waiting until it has been sent again, and the TCP connections inside slow down. In the evening, when the line itself carries less, it is worse.
 
-So the node bounds how much a session has on its way, over all its lanes: the most it has delivered a second in the last ten seconds, times the round trip and a margin of 20 ms. A lane that finds the bound reached holds its DATA until acknowledgements make room. The bound decides what is delivered, and what is delivered decides the bound, so most of it is there to keep it from lowering itself:
+So with `-bound` the node bounds how much a session has on its way, over all its lanes: the most it has delivered a second in the last ten seconds, times the round trip and a margin of 20 ms. A lane that finds the bound reached holds its DATA until acknowledgements make room. The bound decides what is delivered, and what is delivered decides the bound, so most of it is there to keep it from lowering itself:
 
 - **None until the rate has stopped growing,** for half a second or five round trips.
 - **It opens for a moment,** by a third, every two to eight seconds. If an eighth more comes through than before, twice in a row, the margin was too small and grows by half. If nothing more does, it shrinks again.
@@ -280,9 +280,18 @@ In the lab (kernel path, downloads of 8 to 15 s with and without it in turn):
 | Lossy international, 20 Mbit/s, 200 ms | 14.8 | 15.0 | +1% ± 3 |
 | 40 Mbit/s with acknowledgements 30 to 70 ms apart | 32.7 | 32.0 | −2% ± 1.3 |
 
-Rates are in Mbit/s inside the tunnel, means of 3 to 20 rounds, and the ± is one standard error. What the lanes sent again fell by a tenth to two thirds on the fast lines. Under a 4 Mbit/s cap on each connection the rate for a given number of lanes is the same. It takes up to 3% more CPU time for each byte, and on the lossy line a tenth more. None of this has been measured on a real line yet.
+Rates are in Mbit/s inside the tunnel, means of 3 to 20 rounds, and the ± is one standard error. What the lanes sent again fell by a tenth to two thirds on the fast lines. Under a 4 Mbit/s cap on each connection the rate for a given number of lanes is the same. It takes up to 3% more CPU time for each byte, and on the lossy line a tenth more.
 
-The node's `-no-bound` turns it off.
+The price is paid where somebody else downloads on the same line. BBR holds its own against that download, and a bounded session gives way to it. In the lab, on a line of 100 Mbit/s with one ordinary download beside the tunnel's, or an upload that begins (four pairs of 25 s, side by side):
+
+| Line | Without | With | Difference |
+|---|---|---|---|
+| Shared with a download, a queue of 60 ms | 60.8 | 47.1 | −23% ± 5 |
+| Shared with a download, a queue of 120 ms | 46.6 | 38.5 | −18% ± 16 |
+| 45 ms, and 50 ms more once an upload begins | 51.8 | 48.2 | −7% ± 5 |
+| 45 ms, and 110 ms more once an upload begins | 38.6 | 34.5 | −10% ± 8 |
+
+On a real home line, on an evening that turned out quiet, it made no difference: −0.2% ± 0.6 over 18 pairs. It has yet to be measured on one that is slow in the evening, which is what it is for. Until it has shown a gain there it is off unless the node is started with `-bound`.
 
 ### When BBR stops to take a reading
 

@@ -285,7 +285,7 @@ func startTectonic(ctx context.Context, L path, listen uint16, wgAddr string, op
 		Cover:              http.NotFoundHandler(),
 		WireGuard:          wgAddr,
 		MaxLanes:           benchMaxLanes(),
-		NoBound:            os.Getenv("BENCH_NO_BOUND") == "1",
+		Bound:              os.Getenv("BENCH_BOUND") == "1",
 		Logger:             benchLogger(),
 	})
 	if err != nil {

@@ -128,7 +128,7 @@ The third is a line somebody begins an upload on: 100 Mbit/s and 45 ms, and afte
 Mbit/s and ms. The measurement begins as the round trip grows, and shows most over 25 s or more (`-duration`) with
 several downloads (`BENCH_STREAMS=4`).
 
-`BENCH_NO_BOUND=1` has the node leave out its bound on what a session has on its way.
+`BENCH_BOUND=1` has the node bound what a session has on its way.
 
 ## Reading the numbers
 
