@@ -113,7 +113,10 @@ On the kernel path `paths` has three more. One is a cable line at its busy hour 
 the neighbours' traffic shares. It is fitted to a node's connections recorded on such a line of 280
 Mbit/s: what the lanes lose, in what bursts, and their round trips. `BENCH_EVENING` sets another one, as
 `line,mean,peak,every,queue,downloads`: rates in Mbit/s, times in ms, and how many ordinary downloads the
-neighbours run beside their datagrams. `BENCH_SEED` draws another evening.
+neighbours run beside their datagrams. `BENCH_SEED` draws another evening. `BENCH_BESIDE`, as `from,for,cc`, has
+those downloads begin after so many seconds, end after so many more (0: never), and use another congestion
+control. `BENCH_EVENING=100,0,0,100,60,1` is a line of 100 Mbit/s with a queue of 60 ms and one download beside the
+tunnel's; the bench says what the neighbours' downloads got.
 
 **That one does not reproduce how much slower than the bare line a tunnel was in those recordings.** There
 Tectonic got 74–82% of what plain downloads did, and here it gets 97% of WireGuard.

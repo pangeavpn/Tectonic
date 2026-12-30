@@ -667,6 +667,9 @@ func eveningPath() link.Config {
 		QueueBytes: int(line * 1e6 / 8 * queue / 1e3)}
 	if mean > 0 || flows > 0 {
 		c.Cross = &link.CrossTraffic{Mean: int64(mean * 1e6), Peak: int64(peak * 1e6), Every: time.Duration(every * 1e6), Flows: flows}
+		var from, length float64
+		fmt.Sscanf(os.Getenv("BENCH_BESIDE"), "%f,%f,%s", &from, &length, &c.Cross.CC)
+		c.Cross.From, c.Cross.For = time.Duration(from*1e9), time.Duration(length*1e9)
 	}
 	return c
 }

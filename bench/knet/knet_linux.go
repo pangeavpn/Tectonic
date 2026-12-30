@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/rand/v2"
 	"net"
@@ -373,51 +374,92 @@ func (t *Topology) startCross(c link.CrossTraffic, seed int64) (stop func(), err
 		sink.Close()
 		return nil, err
 	}
-	var flows []net.Conn
-	closeAll := func() {
-		for _, f := range flows {
-			f.Close()
+	// What stands for as long as the traffic does. closeAll returns once the port is free again: the next path
+	// has its own downloads on it.
+	ctx, cancel := context.WithCancel(context.Background())
+	var mu sync.Mutex
+	open := []io.Closer{out, sink}
+	keep := func(c io.Closer) {
+		mu.Lock()
+		defer mu.Unlock()
+		if ctx.Err() != nil {
+			c.Close()
+			return
 		}
-		out.Close()
-		sink.Close()
+		open = append(open, c)
+	}
+	var running sync.WaitGroup
+	closeAll := func() {
+		mu.Lock()
+		cancel()
+		for _, c := range open {
+			c.Close()
+		}
+		mu.Unlock()
+		running.Wait()
 	}
 	if c.Flows > 0 {
 		// Not Server's listener, which would give them the node's congestion control.
-		ln, err := (&Host{ns: t.srv, addr: ServerAddr}).ListenTCP(port)
+		ln, err := (&Host{ns: t.srv, addr: ServerAddr, cc: c.CC}).ListenTCP(port)
 		if err != nil {
 			closeAll()
 			return nil, err
 		}
-		defer ln.Close()
-		for range c.Flows {
-			from, err := t.Client().DialTCP(context.Background(), netip.AddrPortFrom(ServerAddr, port))
-			if err != nil {
+		keep(ln)
+		running.Go(func() {
+			for {
+				to, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				keep(to)
+				running.Go(func() {
+					defer to.Close()
+					for buf := make([]byte, 64<<10); ; {
+						if _, err := to.Write(buf); err != nil {
+							return
+						}
+					}
+				})
+			}
+		})
+		begin := func() error {
+			for range c.Flows {
+				from, err := t.Client().DialTCP(ctx, netip.AddrPortFrom(ServerAddr, port))
+				if err != nil {
+					return err
+				}
+				keep(from)
+				if c.For > 0 {
+					time.AfterFunc(c.For, func() { from.Close() })
+				}
+				running.Go(func() {
+					for buf := make([]byte, 64<<10); ; {
+						n, err := from.Read(buf)
+						t.crossed.Add(uint64(n))
+						if err != nil {
+							return
+						}
+					}
+				})
+			}
+			return nil
+		}
+		if c.From == 0 {
+			if err := begin(); err != nil {
 				closeAll()
 				return nil, err
 			}
-			flows = append(flows, from)
-			to, err := ln.Accept()
-			if err != nil {
-				closeAll()
-				return nil, err
-			}
-			flows = append(flows, to)
-			go func() {
-				for buf := make([]byte, 64<<10); ; {
-					if _, err := to.Write(buf); err != nil {
-						return
+		} else {
+			running.Go(func() {
+				select {
+				case <-ctx.Done():
+				case <-time.After(c.From):
+					if err := begin(); err != nil && ctx.Err() == nil {
+						fmt.Fprintln(os.Stderr, "knet: the neighbours' downloads didn't begin:", err)
 					}
 				}
-			}()
-			go func() {
-				for buf := make([]byte, 64<<10); ; {
-					n, err := from.Read(buf)
-					t.crossed.Add(uint64(n))
-					if err != nil {
-						return
-					}
-				}
-			}()
+			})
 		}
 	}
 	done, gone := make(chan struct{}), make(chan struct{})

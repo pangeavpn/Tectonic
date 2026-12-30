@@ -93,6 +93,10 @@ type CrossTraffic struct {
 	// Flows is how many downloads run beside it for as long as the path stands: Linux TCP connections with
 	// the default congestion control, which take what they can get and back off when the queue drops.
 	Flows int
+	// CC is another congestion control for them. They begin once the path has stood for From, and go after For
+	// if that isn't zero.
+	CC        string
+	From, For time.Duration
 }
 
 // Config describes the simulated path. Every setting applies to each
