@@ -321,3 +321,29 @@ func TestUpBatchHoldsWhatTheClientSends(t *testing.T) {
 		t.Errorf("%d gaps once the path no longer has batches", n)
 	}
 }
+
+func TestGrowMakesTheWayUpLonger(t *testing.T) {
+	c := link.Config{Bandwidth: 50e6, RTT: 10 * time.Millisecond}
+	c.Grow.After, c.Grow.By = 500*time.Millisecond, 60*time.Millisecond
+	began := time.Now()
+	client, server := pair(t, setup(t, c), 1200)
+	there := func(from, to net.Conn) time.Duration {
+		sent := time.Now()
+		from.Write([]byte{1})
+		to.SetReadDeadline(sent.Add(2 * time.Second))
+		if _, err := to.Read(make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		}
+		return time.Since(sent)
+	}
+	if up := there(client, server); up > 40*time.Millisecond {
+		t.Errorf("%v on the way up at first", up)
+	}
+	time.Sleep(time.Until(began.Add(time.Second)))
+	if up := there(client, server); up < 60*time.Millisecond || up > 100*time.Millisecond {
+		t.Errorf("%v on the way up later, want 65ms", up)
+	}
+	if down := there(server, client); down > 40*time.Millisecond {
+		t.Errorf("%v on the way down later", down)
+	}
+}

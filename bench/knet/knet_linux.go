@@ -189,6 +189,7 @@ type Topology struct {
 	base [2]devCounters // up, down at the last Configure
 
 	stopCross func() // ends the cross traffic, if there is any
+	grow      *time.Timer
 	crossed   atomic.Uint64
 }
 
@@ -278,6 +279,7 @@ func New() (*Topology, error) {
 // Close tears the topology down. The namespaces, and with them every
 // interface and socket in them, go when the last reference does.
 func (t *Topology) Close() {
+	t.stopGrowing()
 	if t.stopCross != nil {
 		t.stopCross()
 	}
@@ -308,6 +310,7 @@ func (t *Topology) Configure(cfg link.Config) error {
 			return err
 		}
 	}
+	t.stopGrowing()
 	t.rtr.run(nil, "nft", "delete", "table", "inet", "bench") // the last environment's blackholes; none is fine
 	for _, dev := range []string{devRouterClient, devRouterServer} {
 		t.rtr.run(nil, "tc", "qdisc", "del", "dev", dev, "root") // none yet is fine
@@ -340,7 +343,21 @@ func (t *Topology) Configure(cfg link.Config) error {
 	t.mu.Lock()
 	t.cfg, t.base = cfg, [2]devCounters{up, down}
 	t.mu.Unlock()
+	if g := cfg.Grow; g.By > 0 {
+		longer := cfg
+		longer.RTT += 2 * g.By // qdiscs gives each direction half
+		args := qdiscs(devRouterServer, longer)[0]
+		args[2] = "change"
+		t.grow = time.AfterFunc(g.After, func() { t.rtr.run(nil, args...) })
+	}
 	return nil
+}
+
+// stopGrowing leaves the path as it is, from now on.
+func (t *Topology) stopGrowing() {
+	if t.grow != nil {
+		t.grow.Stop()
+	}
 }
 
 // startCross sends c from the server to the client until the returned function is called. The client's

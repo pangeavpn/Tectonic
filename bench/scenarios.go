@@ -671,6 +671,17 @@ func eveningPath() link.Config {
 	return c
 }
 
+// growingPath is a line somebody begins an upload on: what the client sends then waits behind it, and the round
+// trip is that much longer than the least the kernels have seen. BENCH_GROW, as "line,rtt,by,after" in Mbit/s and
+// milliseconds, sets another one.
+func growingPath() link.Config {
+	line, rtt, by, after := 100.0, 45.0, 75.0, 12000.0
+	fmt.Sscanf(os.Getenv("BENCH_GROW"), "%f,%f,%f,%f", &line, &rtt, &by, &after)
+	c := link.Config{Bandwidth: int64(line * 1e6), RTT: time.Duration(rtt * 1e6), QueueBytes: int(line * 1e6 / 8 * 0.04)}
+	c.Grow.After, c.Grow.By = time.Duration(after*1e6), time.Duration(by*1e6)
+	return c
+}
+
 // benchSeed is BENCH_SEED, or def without it: another seed is another evening.
 func benchSeed(def int64) int64 {
 	if n, err := strconv.ParseInt(os.Getenv("BENCH_SEED"), 10, 64); err == nil {
@@ -691,14 +702,15 @@ func scPaths(ctx context.Context, o opts) []row {
 			// The same line with less to give, a shorter queue and acknowledgements in batches. A client
 			// that takes it for 200 Mbit/s overflows it twice a second.
 			namedPath{"Slow cable line (150 Mbit/s, 15 ms, short queue)", link.Config{Bandwidth: 150e6, RTT: 14500 * time.Microsecond,
-				QueueBytes: 318750, UpBatch: [2]time.Duration{4 * time.Millisecond, 18 * time.Millisecond}}})
+				QueueBytes: 318750, UpBatch: [2]time.Duration{4 * time.Millisecond, 18 * time.Millisecond}}},
+			namedPath{"A line that is being uploaded on (100 Mbit/s, 45 ms and then 120)", growingPath()})
 	}
 	for _, p := range paths {
 		if !pathsRe.MatchString(p.name) {
 			continue
 		}
 		po := o
-		po.warm = max(o.warm, 20*p.lc.RTT) // let slow start finish on long paths
+		po.warm = max(o.warm, 20*p.lc.RTT, p.lc.Grow.After) // let slow start finish on long paths
 		o.logf("paths: %s", p.name)
 		res := runBulk(ctx, po, p.lc)
 		rows = append(rows, bulkRows(p.name, res)...)

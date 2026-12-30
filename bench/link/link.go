@@ -124,6 +124,9 @@ type Config struct {
 	// UpBatch, if set, has what the client sends come in batches, this far apart at least and at most, as
 	// a cable modem or a radio link sends the acknowledgements of a download. Only the kernel path has it.
 	UpBatch [2]time.Duration
+	// Grow, if set, has what the client sends take By longer once the path has stood for After, as behind an
+	// upload that fills its line. Only the kernel path has it.
+	Grow struct{ After, By time.Duration }
 	// Seed seeds the loss and jitter generators. The same seed gives each
 	// direction the same sequence of loss decisions.
 	Seed int64
@@ -226,6 +229,8 @@ func (c *Config) validate() error {
 		return errors.New("link: Cross needs the kernel path")
 	case c.UpBatch != [2]time.Duration{}:
 		return errors.New("link: UpBatch needs the kernel path")
+	case c.Grow.By != 0:
+		return errors.New("link: Grow needs the kernel path")
 	case c.Jitter < 0:
 		return errors.New("link: negative Jitter")
 	case c.PerConnRate < 0:
