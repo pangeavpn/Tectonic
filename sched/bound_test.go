@@ -249,6 +249,79 @@ func TestBoundStandsDownForARoundTripItCannotCover(t *testing.T) {
 	}
 }
 
+// The same with a rise of 50 to 110 ms, for a session that sends no faster than it has seen the path deliver, as
+// BBR does: what a moment without the bound lets through is no sign to it that the path has more.
+func TestBoundStandsDownForASenderThatPaces(t *testing.T) {
+	const (
+		rate = 12.5e6
+		step = 5 * time.Millisecond
+		kept = 45 * time.Millisecond
+	)
+	type ack struct {
+		at time.Time
+		n  int
+	}
+	for _, extra := range []time.Duration{0, 50 * time.Millisecond, 75 * time.Millisecond, 110 * time.Millisecond} {
+		var line []ack
+		var got []float64 // in each step
+		var late, credit float64
+		var out, queue int
+		perStep := rate * step.Seconds()
+		pace := 2 * perStep
+		g := Limiter{Bound: true}
+		now := time.Unix(1_800_000_000, 0)
+		for i := range 8000 { // 40 s: the round trip grows after 10, and the last 20 count
+			rtt := kept
+			if i >= 2000 {
+				rtt += extra
+			}
+			n := 0
+			for len(line) > 0 && !line[0].at.After(now) {
+				n += line[0].n
+				line = line[1:]
+			}
+			out -= n
+			got = append(got, float64(n))
+			// The pace is the most it has delivered over one of the last ten round trips. Of every eight, one
+			// goes a quarter faster and the next a quarter slower.
+			if trip := int(rtt / step); i > 10*trip && i%trip == 0 {
+				pace = 0
+				for k := range 10 {
+					var sum float64
+					for _, n := range got[len(got)-(k+1)*trip : len(got)-k*trip] {
+						sum += n
+					}
+					pace = max(pace, sum/float64(trip))
+				}
+				pace *= []float64{1.25, 0.75, 1, 1, 1, 1, 1, 1}[i/trip%8]
+			}
+			g.Report(now, lane.Progress{Delivered: uint64(n), RTT: rtt, MinRTT: kept, Outstanding: -int64(n)})
+			credit = min(credit+pace, 4*pace)
+			for credit >= 1448 && float64(out) < 3*rate*rtt.Seconds() && g.Wait(now, false) == 0 {
+				credit -= 1448
+				out += 1448
+				queue += 1448
+				g.Report(now, lane.Progress{Sent: 1448, RTT: rtt, MinRTT: kept, Outstanding: 1448})
+			}
+			if n := min(queue, int(perStep)); n > 0 {
+				queue -= n
+				line = append(line, ack{now.Add(rtt), n})
+			}
+			if i >= 4000 {
+				late += float64(n)
+			}
+			now = now.Add(step)
+		}
+		st := g.Stats()
+		if share := late / (rate * 20); share < 0.95 {
+			t.Errorf("+%v: carried %.2f of the line, %+v", extra, share, st)
+		}
+		if (st.Rested > 0) != (extra > 0) {
+			t.Errorf("+%v: stood down %d times", extra, st.Rested)
+		}
+	}
+}
+
 // On a long path half a round trip of queue is the bound's own.
 func TestBoundStaysOnALongPath(t *testing.T) {
 	for _, rtt := range []time.Duration{150 * time.Millisecond, 250 * time.Millisecond} {

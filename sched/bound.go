@@ -20,8 +20,8 @@ import (
 // decides what is delivered, so a bound that is too low lowers itself. Four things prevent it. There is
 // none until the rate has stopped growing. It leaves room for more than the path was seen to hold. It opens
 // for a moment every few seconds: if more comes through then, its margin was too small and grows. And it
-// stands down where a larger margin doesn't help either, or where the round trip is far longer than its own
-// queue explains, as behind an upload that fills a home line.
+// stands down where a larger margin doesn't help either, or where the round trip is longer than its own queue
+// explains, as behind an upload that fills a home line, or next to a download that fills its queue.
 //
 // The margin has to cover more than the queue. Acknowledgements on cable, Wi-Fi and mobile links come in
 // batches, and what waits for one counts as on its way. A batch shows as more delivered at once than the
@@ -56,7 +56,8 @@ const (
 	boundGrows = 1.25
 	boundFlat  = 5
 	// Once it has held the session back for boundSure stretches, the bound stands down if the round trip has
-	// been more than boundMarginMax too long in each. Otherwise it opens to boundOpen times itself
+	// been more than boundFar too long in each: on lines the bound fits that was 5 ms at most. Otherwise it
+	// opens to boundOpen times itself
 	// for boundOpenFor, or four round trips. If boundMore times as much comes through as on average in
 	// those stretches, twice in a row, the margin grows by boundWiden: once is often chance, since what a
 	// line delivers in a quarter of a second varies by a tenth. If no more than boundSame times as much
@@ -65,6 +66,7 @@ const (
 	// boundOpenEvery to boundOpenMax. That is less than boundMemory, or the rate an opening showed would be
 	// forgotten before the next.
 	boundSure      = 3
+	boundFar       = 20 * time.Millisecond
 	boundOpenEvery = 2 * time.Second
 	boundOpenMax   = 8 * time.Second
 	boundOpenFor   = 300 * time.Millisecond
@@ -228,7 +230,7 @@ func (b *bound) report(now time.Time, p lane.Progress) {
 	if rtt := b.rtt; rtt > 0 && most.rate > 0 {
 		b.rtt = 0
 		path := time.Duration(most.onPath / most.rate * float64(time.Second))
-		if reached && b.opened.IsZero() && rtt > max(path+b.room, path*3/2)+boundMarginMax {
+		if reached && b.opened.IsZero() && rtt > max(path+b.room, path*3/2)+boundFar {
 			b.far++
 		} else {
 			b.far = 0
