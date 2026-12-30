@@ -528,25 +528,27 @@ func TestPoolDoesNotCountReplacedLanes(t *testing.T) {
 
 // Where windows can't be set, or are as large as they get, there is nothing to try, and no reason for new lanes.
 func TestPoolTriesNoWindowsThatMakeNoDifference(t *testing.T) {
-	for _, unfit := range []bool{true, false} {
-		rate := windowPoolRate
-		if !unfit {
-			rate = 5 * lane.MaxReceiveWindow / (10*time.Millisecond + limitQueue).Seconds()
-		}
-		d := newFakeDialer()
-		d.welcome = 1
-		p := &windowPool{newTestPool(t, d, PoolConfig{ReceiveRate: rate, BaseLanes: 1}), t, d}
-		l := d.next(t)
-		l.unfit.Store(unfit)
-		eventually(t, "the pool finds out", func() (known bool) {
-			p.do(func() { known = !p.looked.IsZero() && !p.fits })
-			return known
-		})
-		p.download(60, 0.5*rate/windowPoolRate, l)
-		p.do(func() {
-			if p.windows.holds != 0 {
-				t.Errorf("windows tried to no purpose: %+v", p.windows)
+	for name, unfit := range map[string]bool{"can't be set": true, "at the maximum": false} {
+		t.Run(name, func(t *testing.T) { // each with its own pool, closed before the next one starts
+			rate := windowPoolRate
+			if !unfit {
+				rate = 5 * lane.MaxReceiveWindow / (10*time.Millisecond + limitQueue).Seconds()
 			}
+			d := newFakeDialer()
+			d.welcome = 1
+			p := &windowPool{newTestPool(t, d, PoolConfig{ReceiveRate: rate, BaseLanes: 1}), t, d}
+			l := d.next(t)
+			l.unfit.Store(unfit)
+			eventually(t, "the pool finds out", func() (known bool) {
+				p.do(func() { known = !p.looked.IsZero() && !p.fits })
+				return known
+			})
+			p.download(60, 0.5*rate/windowPoolRate, l)
+			p.do(func() {
+				if p.windows.holds != 0 {
+					t.Errorf("windows tried to no purpose: %+v", p.windows)
+				}
+			})
 		})
 	}
 }
