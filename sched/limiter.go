@@ -172,11 +172,14 @@ type LimiterStats struct {
 	Eased     uint64  // how many times it came down to what the path delivered
 	StoodDown uint64  // how many times it gave up on a path it did not fit
 	// Bound is the most the session may have on its way now, in bytes, or zero if there is no bound.
-	// Widened is how many times that turned out to be too little, and Rested how many times in a row the
-	// bound has stood down because more didn't help either.
+	// Widened is how many times an opening showed that to be too little. Rested is how many times in a row the
+	// bound has stood down, because more didn't help either or because the session got more without it, with
+	// no more than trialFirst seconds of it between. GaveWay is how many times it has made way for a deep queue;
+	// one that is only just deep counts anew every half minute.
 	Bound   int64
 	Widened uint64
 	Rested  int
+	GaveWay uint64
 }
 
 var _ lane.Limiter = (*Limiter)(nil)
@@ -245,7 +248,7 @@ func (g *Limiter) Stats() LimiterStats {
 	defer g.mu.Unlock()
 	s := g.stats
 	s.Rate = g.rate
-	s.Bound, s.Widened, s.Rested = g.bound.most.Load(), g.bound.widened, g.bound.rested
+	s.Bound, s.Widened, s.Rested, s.GaveWay = g.bound.most.Load(), g.bound.widened, g.bound.rested, g.bound.queue.found
 	return s
 }
 

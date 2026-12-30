@@ -17,11 +17,15 @@ import (
 // most can't know it, and a line that carries less in the evening makes the figure too high.
 //
 // So the node goes by the most the session has delivered lately. That can go wrong in one way: the bound
-// decides what is delivered, so a bound that is too low lowers itself. Four things prevent it. There is
-// none until the rate has stopped growing. It leaves room for more than the path was seen to hold. It opens
-// for a moment every few seconds: if more comes through then, its margin was too small and grows. And it
-// stands down where a larger margin doesn't help either, or where the round trip is longer than its own queue
-// explains, as behind an upload that fills a home line, or next to a download that fills its queue.
+// decides what is delivered, so a bound that is too low lowers itself. Four things prevent it. It leaves room for
+// more than the path was seen to hold. It opens for a moment every few seconds: if more comes through then, its
+// margin was too small and grows. It stands down where a larger margin doesn't help either. And it is on trial
+// (see trial): it lets go now and then, and stands down if the session gets more without it.
+//
+// The last is above all for somebody else's download on the same line. A bounded session gives way to that,
+// delivers less, and the bound follows it down. Where the queue is deep the round trip shows it at once, and the
+// bound makes way (see deepQueue). The openings don't prevent it: they show more, since a larger part of the
+// queue is a larger part of the line, and the margin grows, but more slowly than the other download.
 //
 // The margin has to cover more than the queue. Acknowledgements on cable, Wi-Fi and mobile links come in
 // batches, and what waits for one counts as on its way. A batch shows as more delivered at once than the
@@ -39,7 +43,7 @@ import (
 const (
 	// boundMargin is how long a queue the bound leaves room for at first, and boundMarginMax the most
 	// that grows to. On a long path the room is half a round trip, if that is more.
-	boundMargin    = 20 * time.Millisecond
+	boundMargin    = limitQueue
 	boundMarginMax = 100 * time.Millisecond
 	// The bound is never lower than boundLeast, in bytes, nor than boundLane for each lane. Lines under some
 	// 40 Mbit/s hold less, queue and all, and are left to BBR. A lane's kernel holds some 40 KB it has not
@@ -51,13 +55,7 @@ const (
 	// highest of the last boundMemory seconds counts.
 	boundSpan   = 100 * time.Millisecond
 	boundMemory = 10
-	// A stretch that delivers boundGrows times the highest rate before it shows a session still finding
-	// out what the path carries. The bound comes on after boundFlat stretches in a row that don't.
-	boundGrows = 1.25
-	boundFlat  = 5
-	// Once it has held the session back for boundSure stretches, the bound stands down if the round trip has
-	// been more than boundFar too long in each: on lines the bound fits that was 5 ms at most. Otherwise it
-	// opens to boundOpen times itself
+	// Once it has held the session back for boundSure stretches, the bound opens to boundOpen times itself
 	// for boundOpenFor, or four round trips. If boundMore times as much comes through as on average in
 	// those stretches, twice in a row, the margin grows by boundWiden: once is often chance, since what a
 	// line delivers in a quarter of a second varies by a tenth. If no more than boundSame times as much
@@ -66,7 +64,6 @@ const (
 	// boundOpenEvery to boundOpenMax. That is less than boundMemory, or the rate an opening showed would be
 	// forgotten before the next.
 	boundSure      = 3
-	boundFar       = 20 * time.Millisecond
 	boundOpenEvery = 2 * time.Second
 	boundOpenMax   = 8 * time.Second
 	boundOpenFor   = 300 * time.Millisecond
@@ -90,7 +87,6 @@ type bound struct {
 	margin time.Duration
 	room   time.Duration // margin, or what batches ask for if that is more
 	least  time.Duration // the shortest lane's least round trip lately
-	flat   int           // stretches in a row without growth
 
 	// The stretch being measured. transit is what was delivered times the round trips it took.
 	from                     time.Time
@@ -108,8 +104,9 @@ type bound struct {
 	nRecent int
 	was     bool // it was reached in the stretch before this one
 
-	rtt time.Duration // the shortest round trip of a lane that delivers, in this stretch
-	far int           // stretches in a row in which that was too long
+	rtt   time.Duration // the shortest round trip of a lane that delivers, in this stretch
+	queue deepQueue
+	trial trial
 
 	opened   time.Time     // when the bound opened; zero while it isn't open
 	next     time.Time     // it doesn't open before this
@@ -159,7 +156,8 @@ func (b *bound) report(now time.Time, p lane.Progress) {
 			b.margin, b.room = boundMargin, boundMargin
 		}
 		b.from, b.sent, b.delivered, b.transit, b.lastDelivered, b.lastSpan = now, 0, 0, 0, 0, 0
-		b.batch, b.largest, b.rtt, b.far, b.was = 0, 0, 0, 0, false
+		b.batch, b.largest, b.rtt, b.queue.sure, b.was = 0, 0, 0, 0, false
+		b.trial.pause()
 		b.reached.Store(false)
 		b.pause(now)
 		return
@@ -174,6 +172,7 @@ func (b *bound) report(now time.Time, p lane.Progress) {
 	if p.Delivered > 0 {
 		s.least = shorter(s.least, p.MinRTT)
 		b.rtt = shorter(b.rtt, p.RTT)
+		b.queue.lane(now, p.MinRTT)
 		rtt := p.MinRTT
 		if least := shorter(b.least, s.least); rtt <= least+b.room {
 			rtt = least
@@ -201,20 +200,23 @@ func (b *bound) report(now time.Time, p lane.Progress) {
 	if b.delivered > 0 {
 		onPath = rate * b.transit / b.delivered
 	}
+	if busy && span <= 2*due {
+		b.trial.stretch(now, b.delivered, span)
+	} else {
+		b.trial.pause()
+	}
 	b.lastDelivered, b.lastSpan = b.delivered, span.Seconds()
 	b.from, b.sent, b.delivered, b.transit = now, 0, 0, 0
-	switch {
-	case rate > boundGrows*most.rate:
-		b.flat = 0
-	case busy:
-		b.flat++
-	}
 	if busy && most.rate > 0 {
 		d := time.Duration(b.largest / most.rate * float64(time.Second))
 		s.batches, s.n = s.batches+d, s.n+1
 		most.batches, most.n = most.batches+d, most.n+1
 	}
 	b.batch, b.largest = 0, 0
+	if most.rate == 0 {
+		b.trial.turn(false) // it has been too long since the last download
+		b.trial.every = 0
+	}
 	s.rate, s.onPath = max(s.rate, rate), max(s.onPath, onPath)
 	most.rate, most.onPath = max(most.rate, rate), max(most.onPath, onPath)
 
@@ -227,26 +229,74 @@ func (b *bound) report(now time.Time, p lane.Progress) {
 		b.nRecent++
 	}
 	b.was = reached
-	if rtt := b.rtt; rtt > 0 && most.rate > 0 {
-		b.rtt = 0
-		path := time.Duration(most.onPath / most.rate * float64(time.Second))
-		if reached && b.opened.IsZero() && rtt > max(path+b.room, path*3/2)+boundFar {
-			b.far++
-		} else {
-			b.far = 0
+	if was := b.queue.deep(now); busy && span <= 2*due && b.queue.stretch(now, b.rtt, max(limitQueue, b.queue.nearest/2)) {
+		if !was {
+			b.say("bound makes way for a deep queue", "rtt", b.rtt, "nearest", b.queue.nearest, "margin", b.margin, "bytes", b.most.Load())
 		}
-		if b.far >= boundSure {
-			b.stand(now)
-		}
+		b.margin, b.more = boundMargin, false // what the openings showed was somebody else's part of the line
+		b.pause(now)
 	}
+	b.rtt = 0
 	open := b.open(now, got, most)
 	b.least, b.room = most.least, max(b.margin, most.batch())
-	if b.flat < boundFlat || most.onPath == 0 || now.Before(b.rest) {
+	if !b.fits(now, most.onPath == 0 || b.queue.deep(now)) {
 		b.most.Store(0)
 		return
 	}
 	hold := max(most.onPath+most.rate*b.room.Seconds(), most.onPath*3/2, boundLeast, float64(b.lanes)*boundLane)
 	b.most.Store(int64(open * hold))
+}
+
+// fits reports whether there is to be a bound for the next stretch, and has it on trial. not is whether there
+// can't be one whatever a trial shows.
+func (b *bound) fits(now time.Time, not bool) bool {
+	t := &b.trial
+	switch {
+	case not || now.Before(b.rest):
+		if t.on {
+			t.every = trialFirst // whoever fills the queue may still be there when the bound comes back
+		}
+		if t.on || t.held > 0 {
+			t.turn(false)
+		}
+	case t.on && t.outgrown():
+		t.turn(false)
+		t.every = trialFirst
+		b.pause(now)
+	case t.on && t.due():
+		held := 0.0
+		if t.row >= trialSure {
+			held = t.last(trialSure, 0)
+		}
+		b.say("bound lets go for a trial", "held_mbit", held*8/1e6, "free_mbit", t.free*8/1e6, "after", t.n, "margin", b.margin)
+		if t.n >= t.every {
+			t.every = min(2*t.every, trialLast)
+		} else {
+			t.every = trialFirst // something was lost, whatever this trial shows
+		}
+		if t.soon = t.n <= trialFirst; !t.soon && held > 0 {
+			b.rested = 0
+		}
+		t.turn(false)
+		t.held = held
+		b.pause(now)
+	case !t.on && t.steady():
+		free, held := t.last(trialWatch/2, 0), t.held
+		more := held > 0 && free > trialGrows*held
+		if more || t.every == 0 || held > 0 && free < trialLess*t.free {
+			t.every = trialFirst // the line has changed, or there is somebody else on it now
+		}
+		if more && t.soon {
+			b.say("bound costs the session its share", "held_mbit", held*8/1e6, "free_mbit", free*8/1e6)
+			t.held = 0
+			b.stand(now)
+			break
+		}
+		b.say("bound on", "free_mbit", free*8/1e6, "held_mbit", held*8/1e6, "rtt", b.queue.nearest)
+		t.turn(true)
+		t.free = free
+	}
+	return t.on
 }
 
 // pause is for when the session stopped by itself for a while: an opening that fell into it shows nothing, and
@@ -319,12 +369,9 @@ func (b *bound) open(now time.Time, got float64, most boundSecond) float64 {
 			b.margin = max(time.Duration(float64(b.margin)*boundNarrow), boundMargin)
 		}
 		b.every = min(max(2*b.every, boundOpenEvery), boundOpenMax)
-		b.rested = 0
 	}
-	if b.log != nil {
-		b.log("bound opened", "through_mbit", through*8/1e6, "before_mbit", b.before*8/1e6, "margin", b.margin, "batch", most.batch(),
-			"rtt", most.least, "longest", most.rtt, "bytes", b.most.Load(), "widened", b.widened, "rested", b.rested)
-	}
+	b.say("bound opened", "through_mbit", through*8/1e6, "before_mbit", b.before*8/1e6, "margin", b.margin, "batch", most.batch(),
+		"rtt", most.least, "longest", most.rtt, "bytes", b.most.Load(), "widened", b.widened, "rested", b.rested)
 	b.more, b.opened, b.next = more, time.Time{}, now.Add(b.every)
 	b.nRecent, b.was = 0, false
 	return 1
@@ -346,8 +393,12 @@ func (b *bound) widen(now time.Time, least time.Duration) {
 func (b *bound) stand(now time.Time) {
 	b.rest = now.Add(min(limitRest<<min(b.rested, 10), limitRestMax))
 	b.rested++
-	b.far, b.nRecent = 0, 0
+	b.nRecent, b.more = 0, false
+	b.say("bound stands down", "for", b.rest.Sub(now), "margin", b.margin)
+}
+
+func (b *bound) say(msg string, args ...any) {
 	if b.log != nil {
-		b.log("bound stands down", "for", b.rest.Sub(now), "margin", b.margin)
+		b.log(msg, args...)
 	}
 }

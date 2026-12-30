@@ -15,6 +15,7 @@ type boundPath struct {
 	rtt, batch time.Duration
 	least      time.Duration // the least round trip the lanes report, if not rtt
 	loss       float64
+	untried    bool // no trial once the bound is on: only its openings can help
 
 	g   Limiter
 	now time.Time
@@ -34,6 +35,9 @@ func (p *boundPath) run(d time.Duration) (rate float64, queue time.Duration) {
 	}
 	var total float64
 	for end := p.now.Add(d); p.now.Before(end); p.now = p.now.Add(step) {
+		if t := &p.g.bound.trial; p.untried && t.on {
+			t.up, t.n, t.row = 0, 0, 0
+		}
 		got := min(p.rate, p.out/(p.rtt+p.batch).Seconds()) * step.Seconds()
 		was := p.out
 		p.out -= got
@@ -55,6 +59,18 @@ func (p *boundPath) run(d time.Duration) (rate float64, queue time.Duration) {
 	return total / d.Seconds(), queue
 }
 
+// bound has the session find out what the path carries, until there is a bound.
+func (p *boundPath) bound(t *testing.T) {
+	t.Helper()
+	for range 100 {
+		if p.g.Stats().Bound > 0 {
+			return
+		}
+		p.run(100 * time.Millisecond)
+	}
+	t.Fatalf("no bound after 10 s, %+v", p.g.Stats())
+}
+
 // pause has what is on its way arrive, and then nothing happen for d.
 func (p *boundPath) pause(d time.Duration) {
 	p.g.Report(p.now, lane.Progress{Delivered: uint64(p.out), RTT: p.rtt, MinRTT: p.rtt, Outstanding: -int64(p.out)})
@@ -66,6 +82,7 @@ func TestBoundKeepsTheQueueShort(t *testing.T) {
 	if p.run(200 * time.Millisecond); p.g.Stats().Bound != 0 {
 		t.Fatal("bound before the session had found out what the path carries")
 	}
+	p.bound(t)
 	p.run(time.Second)
 	// Between two openings.
 	for !p.g.bound.opened.IsZero() {
@@ -85,7 +102,7 @@ func TestBoundKeepsTheQueueShort(t *testing.T) {
 // acknowledgements, and a session whose count is wrong would stop for good.
 func TestBoundLetsAnEmptyLaneSend(t *testing.T) {
 	p := newBoundPath(25e6, 15*time.Millisecond)
-	p.run(5 * time.Second)
+	p.bound(t)
 	p.g.bound.out.Store(1 << 30)
 	if busy, empty := p.g.Wait(p.now, false), p.g.Wait(p.now, true); busy == 0 || empty != 0 {
 		t.Fatalf("a busy lane waits %v and an empty one %v", busy, empty)
@@ -93,17 +110,22 @@ func TestBoundLetsAnEmptyLaneSend(t *testing.T) {
 }
 
 func TestBoundIsOffUnlessAskedFor(t *testing.T) {
-	p := newBoundPath(25e6, 15*time.Millisecond)
-	p.g.Bound = false
-	if p.run(3 * time.Second); p.g.Stats().Bound != 0 || p.out < 0.9*p.most {
-		t.Fatalf("%+v with %.0f bytes on their way, want no bound and %.0f", p.g.Stats(), p.out, p.most)
+	for _, asked := range []bool{false, true} {
+		p := newBoundPath(25e6, 15*time.Millisecond)
+		p.g.Bound = asked
+		p.run((trialWatch + 2) * time.Second)
+		if s := p.g.Stats(); (s.Bound > 0) != asked || !asked && p.out < 0.9*p.most {
+			t.Errorf("asked for: %v, and %+v with %.0f of %.0f bytes on their way", asked, s, p.out, p.most)
+		}
 	}
 }
 
 // A line that carries less in the evening: the bound follows once the old rate is forgotten.
 func TestBoundFollowsThePath(t *testing.T) {
 	p := newBoundPath(35e6, 15*time.Millisecond)
-	p.run(5 * time.Second)
+	p.untried = true
+	p.bound(t)
+	p.run(time.Second)
 	high := p.g.Stats().Bound
 	p.rate = 20e6
 	p.run((boundMemory + 1) * time.Second)
@@ -123,7 +145,8 @@ func TestBoundFollowsThePath(t *testing.T) {
 // under what the path carries, and lower itself from there.
 func TestBoundWidensWhereItHoldsTheSessionBack(t *testing.T) {
 	p := newBoundPath(25e6, 15*time.Millisecond)
-	p.run(300 * time.Millisecond)
+	p.untried = true
+	p.bound(t)
 	p.batch, p.most = 60*time.Millisecond, 3*25e6*0.075
 	p.run(40 * time.Second)
 	if rate, _ := p.run(10 * time.Second); rate < 0.9*p.rate || p.g.Stats().Widened == 0 {
@@ -134,8 +157,8 @@ func TestBoundWidensWhereItHoldsTheSessionBack(t *testing.T) {
 func TestBoundIgnoresLoss(t *testing.T) {
 	clean, lossy := newBoundPath(5e6, 150*time.Millisecond), newBoundPath(5e6, 150*time.Millisecond)
 	lossy.loss = 0.04
-	clean.run(20 * time.Second)
-	lossy.run(20 * time.Second)
+	clean.run(12 * time.Second)
+	lossy.run(12 * time.Second)
 	if a, b := clean.g.Stats().Bound, lossy.g.Stats().Bound; a != b || a == 0 {
 		t.Fatalf("bound at %d with loss and %d without", b, a)
 	}
@@ -144,10 +167,7 @@ func TestBoundIgnoresLoss(t *testing.T) {
 // What a session did before a long pause says little about the path after it.
 func TestBoundGoesWithAPause(t *testing.T) {
 	p := newBoundPath(25e6, 15*time.Millisecond)
-	p.run(5 * time.Second)
-	if p.g.Stats().Bound == 0 {
-		t.Fatal("no bound")
-	}
+	p.bound(t)
 	p.now = p.now.Add((boundMemory + 1) * time.Second)
 	if p.run(200 * time.Millisecond); p.g.Stats().Bound != 0 {
 		t.Fatalf("still bound at %d bytes after a pause", p.g.Stats().Bound)
@@ -158,7 +178,8 @@ func TestBoundGoesWithAPause(t *testing.T) {
 func TestBoundWidensAtItsFloor(t *testing.T) {
 	for _, rate := range []float64{4e6, 5e6, 6.25e6} {
 		p := newBoundPath(rate, 15*time.Millisecond)
-		p.run(300 * time.Millisecond)
+		p.untried = true
+		p.bound(t)
 		p.batch, p.most = 60*time.Millisecond, 3*rate*0.075
 		p.run(50 * time.Second)
 		if got, _ := p.run(10 * time.Second); got < 0.8*p.rate {
@@ -170,7 +191,7 @@ func TestBoundWidensAtItsFloor(t *testing.T) {
 // A route that has become longer under the lanes, whose kernels go on reporting the least they ever saw.
 func TestBoundOutlivesARouteThatGrew(t *testing.T) {
 	p := newBoundPath(12.5e6, 20*time.Millisecond)
-	p.run(20 * time.Second)
+	p.bound(t)
 	p.least, p.rtt, p.most = p.rtt, 100*time.Millisecond, 3*12.5e6*0.1
 	p.run(40 * time.Second)
 	if got, _ := p.run(20 * time.Second); got < 0.8*p.rate {
@@ -185,9 +206,10 @@ func TestBoundStandsDownWhereItsMarginCannotGrow(t *testing.T) {
 		{20 * time.Millisecond, 180 * time.Millisecond},
 	} {
 		p := newBoundPath(6.25e6, c.rtt)
+		p.untried = true
 		p.batch, p.most = c.batch, 3*6.25e6*(c.rtt+c.batch).Seconds()
 		p.run(60 * time.Second)
-		if got, _ := p.run(3 * time.Minute); got < 0.85*p.rate {
+		if got, _ := p.run(3 * time.Minute); got < 0.85*p.rate || p.g.Stats().Rested == 0 {
 			t.Errorf("%v: carried %.1f of %.1f MB/s, %+v", c, got/1e6, p.rate/1e6, p.g.Stats())
 		}
 	}
@@ -196,7 +218,7 @@ func TestBoundStandsDownWhereItsMarginCannotGrow(t *testing.T) {
 // Someone at home starts an upload, and every acknowledgement waits behind it for longer than any margin covers.
 // The kernels go on reporting the least round trip they ever saw. Here what is sent comes back after exactly a
 // round trip, so that a session held too low sends one burst in each.
-func TestBoundStandsDownForARoundTripItCannotCover(t *testing.T) {
+func TestBoundMakesWayForARoundTripItCannotCover(t *testing.T) {
 	const (
 		rate = 12.5e6
 		step = 5 * time.Millisecond
@@ -243,15 +265,15 @@ func TestBoundStandsDownForARoundTripItCannotCover(t *testing.T) {
 		if share := float64(late) / (rate * 10); share < 0.9 {
 			t.Errorf("+%v: carried %.2f of the line, %+v", extra, share, st)
 		}
-		if (st.Rested > 0) != (extra > 0) {
-			t.Errorf("+%v: stood down %d times", extra, st.Rested)
+		if (st.GaveWay > 0) != (extra > 0) || st.Rested > 0 {
+			t.Errorf("+%v: %+v", extra, st)
 		}
 	}
 }
 
 // The same with a rise of 50 to 110 ms, for a session that sends no faster than it has seen the path deliver, as
 // BBR does: what a moment without the bound lets through is no sign to it that the path has more.
-func TestBoundStandsDownForASenderThatPaces(t *testing.T) {
+func TestBoundMakesWayForASenderThatPaces(t *testing.T) {
 	const (
 		rate = 12.5e6
 		step = 5 * time.Millisecond
@@ -316,8 +338,8 @@ func TestBoundStandsDownForASenderThatPaces(t *testing.T) {
 		if share := late / (rate * 20); share < 0.95 {
 			t.Errorf("+%v: carried %.2f of the line, %+v", extra, share, st)
 		}
-		if (st.Rested > 0) != (extra > 0) {
-			t.Errorf("+%v: stood down %d times", extra, st.Rested)
+		if (st.GaveWay > 0) != (extra > 0) || st.Rested > 0 {
+			t.Errorf("+%v: %+v", extra, st)
 		}
 	}
 }
@@ -328,12 +350,12 @@ func TestBoundStaysOnALongPath(t *testing.T) {
 		g := Limiter{Bound: true}
 		now := time.Unix(1_800_000_000, 0)
 		g.bound.out.Store(1 << 20)
-		for range 4000 { // of 5 ms
+		for range 1600 { // of 5 ms
 			now = now.Add(5 * time.Millisecond)
 			g.bound.reached.Store(true)
 			g.Report(now, lane.Progress{Sent: 60_000, Delivered: 60_000, RTT: rtt * 3 / 2, MinRTT: rtt})
 		}
-		if s := g.Stats(); s.Bound == 0 || s.Rested != 0 {
+		if s := g.Stats(); s.Bound == 0 || s.Rested != 0 || s.GaveWay != 0 {
 			t.Errorf("%v: %+v", rtt, s)
 		}
 	}
@@ -342,6 +364,7 @@ func TestBoundStaysOnALongPath(t *testing.T) {
 // A single opening that shows more is often chance, after a rest as well.
 func TestBoundTakesTwoOpeningsToStandDownAgain(t *testing.T) {
 	p := newBoundPath(6.25e6, 100*time.Millisecond)
+	p.untried = true
 	p.batch, p.most = 200*time.Millisecond, 3*6.25e6*0.3
 	for range 600 {
 		if p.g.Stats().Rested > 0 {
@@ -378,9 +401,9 @@ func TestBoundTakesNoRateFromABacklog(t *testing.T) {
 	g := Limiter{Bound: true}
 	now := time.Unix(1_800_000_000, 0)
 	held, off := 0, 0
-	for i := range 3800 { // of 5 ms
+	for i := range 3100 { // of 5 ms
 		now = now.Add(5 * time.Millisecond)
-		if i >= 400 && i%1600 < 20 { // away for 100 ms
+		if i >= 1400 && i%700 < 20 { // away for 100 ms
 			held += n
 			continue
 		}
@@ -391,7 +414,7 @@ func TestBoundTakesNoRateFromABacklog(t *testing.T) {
 			p.Outstanding = 937_500
 		}
 		g.Report(now, p)
-		if i > 600 && g.Stats().Bound == 0 {
+		if i > 1300 && g.Stats().Bound == 0 {
 			off++
 		}
 	}
@@ -403,7 +426,7 @@ func TestBoundTakesNoRateFromABacklog(t *testing.T) {
 // Bursts with nothing on its way between them: the pause before a burst is not the path's doing.
 func TestBoundKeepsTheRateOfShortBursts(t *testing.T) {
 	p := newBoundPath(12.5e6, 50*time.Millisecond)
-	p.run(3 * time.Second)
+	p.bound(t)
 	for range 20 {
 		p.pause(1300 * time.Millisecond)
 		p.run(200 * time.Millisecond)
@@ -418,6 +441,9 @@ func TestBoundKeepsTheRateOfShortBursts(t *testing.T) {
 func TestBoundDoesNotWidenForBursts(t *testing.T) {
 	for phase := range 8 {
 		p := newBoundPath(12.5e6, 15*time.Millisecond)
+		p.untried = true
+		p.bound(t)
+		p.pause(3360 * time.Millisecond)
 		most := p.most
 		for range 15 {
 			for _, f := range []float64{0.1, 0.25, 0.5} { // the TCP inside starts slowly
@@ -428,7 +454,7 @@ func TestBoundDoesNotWidenForBursts(t *testing.T) {
 			p.run(640*time.Millisecond + time.Duration(phase)*85*time.Millisecond)
 			p.pause(3360 * time.Millisecond)
 		}
-		if s := p.g.Stats(); s.Widened != 0 || p.g.bound.margin != boundMargin {
+		if s := p.g.Stats(); s.Widened != 0 || s.Bound == 0 || p.g.bound.margin != boundMargin {
 			t.Errorf("phase %d: margin %v after bursts on a clean line, %+v", phase, p.g.bound.margin, s)
 		}
 	}
@@ -437,8 +463,10 @@ func TestBoundDoesNotWidenForBursts(t *testing.T) {
 // A shortfall too small to show in an opening must not add to itself between two of them.
 func TestBoundRemembersWhatAnOpeningShowed(t *testing.T) {
 	p := newBoundPath(12.5e6, 15*time.Millisecond)
+	p.untried = true
 	p.batch, p.most = 24*time.Millisecond, 3*12.5e6*0.039
-	p.run(5 * time.Second)
+	p.bound(t)
+	p.run(4 * time.Second)
 	for i := range 40 {
 		if got, _ := p.run(time.Second); got < 0.85*p.rate {
 			t.Fatalf("second %d: carried %.1f of %.1f MB/s, %+v", i, got/1e6, p.rate/1e6, p.g.Stats())
@@ -460,7 +488,7 @@ func TestBoundFitsTheLongerOfTwoPaths(t *testing.T) {
 		need += l.rate * l.rtt.Seconds()
 	}
 	g.bound.out.Store(int64(need))
-	for range 400 { // of 5 ms
+	for range 1600 { // of 5 ms
 		now = now.Add(5 * time.Millisecond)
 		for _, l := range lanes {
 			n := uint64(l.rate * 0.005)
@@ -481,7 +509,7 @@ func TestBoundMakesRoomForBatches(t *testing.T) {
 		g := Limiter{Bound: true}
 		now := time.Unix(1_800_000_000, 0)
 		g.bound.out.Store(1 << 20)
-		for n := 0; now.Before(time.Unix(1_800_000_009, 0)); n++ {
+		for n := 0; now.Before(time.Unix(1_800_000_013, 0)); n++ {
 			d, since, parts := every(n), time.Millisecond, 4
 			if now = now.Add(d); seldom {
 				since, parts = d, 1
@@ -490,6 +518,9 @@ func TestBoundMakesRoomForBatches(t *testing.T) {
 				part := uint64(rate * d.Seconds() / float64(parts))
 				g.Report(now.Add(time.Duration(i)*time.Millisecond), lane.Progress{Sent: part, Delivered: part, RTT: rtt, MinRTT: rtt, Since: since})
 			}
+		}
+		if g.Stats().Bound == 0 {
+			t.Error("no bound")
 		}
 		return float64(g.Stats().Bound)
 	}
@@ -517,7 +548,7 @@ func TestBoundLeavesRoomForManySlowLanes(t *testing.T) {
 	g := Limiter{Bound: true}
 	now := time.Unix(1_800_000_000, 0)
 	const lanes = 8
-	for i := range 1000 { // of 5 ms
+	for i := range 1600 { // of 5 ms
 		now = now.Add(5 * time.Millisecond)
 		for range lanes {
 			p := lane.Progress{Sent: 2_500, Delivered: 2_500, RTT: 50 * time.Millisecond, MinRTT: 50 * time.Millisecond}
@@ -549,7 +580,7 @@ func TestBoundKnowsItsOwnQueueInANewLanesRoundTrip(t *testing.T) {
 	g := Limiter{Bound: true}
 	now := time.Unix(1_800_000_000, 0)
 	g.bound.out.Store(1 << 20)
-	for range 1000 { // of 5 ms
+	for range 1600 { // of 5 ms
 		now = now.Add(5 * time.Millisecond)
 		for _, rtt := range []time.Duration{15 * time.Millisecond, 34 * time.Millisecond} {
 			g.Report(now, lane.Progress{Sent: 60_000, Delivered: 60_000, RTT: 35 * time.Millisecond, MinRTT: rtt})
@@ -561,12 +592,12 @@ func TestBoundKnowsItsOwnQueueInANewLanesRoundTrip(t *testing.T) {
 }
 
 // A lane left behind on Wi-Fi goes on sending its last segments again. Its round trip says nothing about the
-// mobile path the others are on.
+// mobile path the others are on, not even that it is longer than it need be.
 func TestBoundTakesNoRoundTripFromALaneThatDeliversNothing(t *testing.T) {
 	g := Limiter{Bound: true}
 	now := time.Unix(1_800_000_000, 0)
-	run := func(steps int, rate float64, rtt time.Duration, dead bool) {
-		for i := range steps { // of 5 ms
+	run := func(d time.Duration, rate float64, rtt time.Duration, dead bool) {
+		for i := range int(d / (5 * time.Millisecond)) {
 			now = now.Add(5 * time.Millisecond)
 			n := uint64(rate * 0.005)
 			g.Report(now, lane.Progress{Sent: n, Delivered: n, RTT: rtt, MinRTT: rtt})
@@ -576,9 +607,10 @@ func TestBoundTakesNoRoundTripFromALaneThatDeliversNothing(t *testing.T) {
 		}
 	}
 	g.bound.out.Store(1 << 20)
-	run(400, 12.5e6, 15*time.Millisecond, false)
-	run(2400, 6.25e6, 90*time.Millisecond, true)
-	if got, need := float64(g.Stats().Bound), 6.25e6*0.090; got < need {
-		t.Fatalf("bound at %.0f bytes, and the path alone holds %.0f", got, need)
+	run(2*time.Second, 12.5e6, 15*time.Millisecond, false)
+	// Until nobody remembers the old path any more, the new one looks like the old with a deep queue.
+	run(nearestFor+deepFor+(trialWatch+2)*time.Second, 12.5e6, 90*time.Millisecond, true)
+	if got, need := float64(g.Stats().Bound), 12.5e6*0.090; got < need {
+		t.Fatalf("bound at %.0f bytes, and the path alone holds %.0f, %+v", got, need, g.Stats())
 	}
 }
