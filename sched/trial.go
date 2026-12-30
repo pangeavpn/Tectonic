@@ -61,12 +61,17 @@ const (
 
 // stretch takes what a stretch that ends now delivered, in which the session was busy.
 func (t *trial) stretch(now time.Time, delivered float64, span time.Duration) {
-	if quiet := now.Sub(t.busy) - span; quiet > trialQuiet && !t.busy.IsZero() {
-		if quiet > boundMemory*time.Second {
-			// It has been too long since the last download: the trial begins again.
-			t.turn(false)
-			t.every = 0
-		}
+	if !t.busy.IsZero() && now.Sub(t.busy)-span > boundMemory*time.Second {
+		// It has been too long since the last download: the trial begins again.
+		t.turn(false)
+		t.every = 0
+	}
+	t.add(now, delivered, span)
+}
+
+// add counts a stretch to the second it falls into.
+func (t *trial) add(now time.Time, delivered float64, span time.Duration) {
+	if !t.busy.IsZero() && now.Sub(t.busy)-span > trialQuiet {
 		t.row = -1
 	}
 	t.got, t.span, t.busy = t.got+delivered, t.span+span, now
@@ -102,12 +107,14 @@ func (t *trial) last(n, skip int) float64 {
 // steady reports whether the session has stopped growing since the bound went. If it went for a trial, a share that
 // comes back slowly must not pass for none: then the session may hardly grow any more, or has had twice as long.
 func (t *trial) steady() bool {
+	return t.row >= trialWatch && !t.grows(trialGrows) &&
+		(t.held == 0 || !t.grows(trialStill) || t.row >= 2*trialWatch)
+}
+
+// grows reports whether the second half of the last trialWatch seconds brought more than by times the first.
+func (t *trial) grows(by float64) bool {
 	const half = trialWatch / 2
-	if t.row < trialWatch {
-		return false
-	}
-	now, before := t.last(half, 0), t.last(half, half)
-	return now <= trialGrows*before && (t.held == 0 || now <= trialStill*before || t.row >= 2*trialWatch)
+	return t.last(half, 0) > by*t.last(half, half)
 }
 
 // outgrown reports whether what the session got before the bound came on says nothing any more.

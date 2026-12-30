@@ -155,6 +155,18 @@ func (t *throttle) clamp(base, limit int) int {
 	return t.extra
 }
 
+// disturbed tells the throttle that what the lanes get is about to change for another reason, and lanes with it. A
+// probe under way would take that for a payoff, so it ends, and there is none for a while.
+func (t *throttle) disturbed(now time.Time) {
+	if t.probing {
+		t.probing = false
+		t.extra = max(0, t.extra-1)
+	}
+	if next := now.Add(t.backoffMin); next.After(t.nextProbe) {
+		t.nextProbe = next
+	}
+}
+
 // laneAdded tells the throttle a lane came up. While probing, the probe is
 // judged only once that lane has had time to settle.
 func (t *throttle) laneAdded(now time.Time) {

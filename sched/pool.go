@@ -6,6 +6,7 @@ import (
 	crand "crypto/rand"
 	"errors"
 	"log/slog"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -35,9 +36,9 @@ type PoolLane interface {
 	// longer than its round trip.
 	Suspect() bool
 	SetPlanner(*shape.Planner)
-	// SetReceiveWindow holds what the node may have in flight on the lane to about n bytes, and
-	// reports whether that is in force (see lane.Lane.SetReceiveWindow).
-	SetReceiveWindow(n int) bool
+	// SetReceiveWindow holds what the node may have in flight on the lane to about n bytes, and reports
+	// whether it can, and whether that is in force (see lane.Lane.SetReceiveWindow).
+	SetReceiveWindow(n int) (can, done bool)
 }
 
 // DialRequest asks the dialer for one new lane.
@@ -97,8 +98,10 @@ type PoolConfig struct {
 	// Redundant copies light traffic onto a second lane (Scheduler.Redundant).
 	Redundant bool
 	// ReceiveRate is what the network delivers at its fastest, in bytes a second. When set, the lanes
-	// together offer the node a window for that rate (see fitWindows), and tell it that its own send
-	// limit is not needed: that limit makes room by holding the session to nine tenths of the path.
+	// together offer the node a window for that rate (see fitWindows), except where that costs the session its
+	// place beside somebody else's download (see windowTrial). They tell it to stand its own send limit down,
+	// which makes room by holding the session to nine tenths of the path. That goes for open windows too: with
+	// Redundant the limit gives the line to the other download, as the windows did.
 	ReceiveRate float64
 	Logger      *slog.Logger
 	// DialTimeout bounds one lane dial. Zero means 20 s.
@@ -216,6 +219,11 @@ type Pool struct {
 	reopenAfter time.Duration
 	thr         *throttle
 	lastSample  time.Time
+	queue       deepQueue // what fitWindows knows of the queue on the path, and when it last looked
+	looked      time.Time
+	lookBusy    bool // the session was busy then
+	windows     windowTrial
+	fits        bool // a lane's window can be set, and fitting it makes a difference
 	// recsGone is the records written by lanes that have ended, so the
 	// total survives churn.
 	recsGone uint64
@@ -238,10 +246,12 @@ type laneState struct {
 	carried     uint64     // payload bytes either way when last looked at, once a replacement is up
 	quietSince  time.Time  // since when that has not changed
 	replacement bool       // a replacement for this lane is being dialed or is up
+	stale       bool       // a new lane is to replace this one at once, for windowTrial
 	moved       bool       // opened on a network the device has since left
 	upAt        time.Time
 	lastUp      uint64
 	lastDown    uint64
+	lookedAt    [2]uint64 // what it had received and sent when the pool last looked at the line
 }
 
 // dialNet is one network the device has been on, as the dials begun there see it.
@@ -301,6 +311,8 @@ func NewPool(cfg PoolConfig) *Pool {
 		rng:        rand.New(rand.NewChaCha8(seed)),
 	}
 	p.dialNet = p.newDialNet()
+	p.windows.line, p.windows.rng = cfg.ReceiveRate, p.rng
+	p.windows.anew()
 	p.limit.Log = log.Debug
 	p.limit.Latency = cfg.Redundant
 	p.sched.Redundant = cfg.Redundant
@@ -364,6 +376,8 @@ func (p *Pool) NetworkChanged() {
 		p.backoff, p.nextDial = 0, time.Time{}
 		p.dialNet.cancel()
 		p.dialNet, p.dialing = p.newDialNet(), 0
+		p.queue = deepQueue{} // the round trips of another path
+		p.windows.anew()
 		for st := range p.lanes {
 			st.moved = true
 		}
@@ -494,7 +508,7 @@ func (p *Pool) loop() {
 			return
 		}
 		now := time.Now()
-		next := min(p.maintain(now), p.fitWindows())
+		next := min(p.maintain(now), p.fitWindows(now))
 		if !timer.Stop() {
 			select {
 			case <-timer.C:
@@ -711,7 +725,11 @@ func (p *Pool) maintain(now time.Time) time.Duration {
 				continue
 			}
 			quiet := now.Sub(old.quietSince) >= p.churn.Overlap
-			spent := now.Sub(st.handoverAt) >= p.churn.MaxOverlap ||
+			overlap := p.churn.MaxOverlap
+			if old.stale {
+				overlap = min(overlap, windowOverlap)
+			}
+			spent := now.Sub(st.handoverAt) >= overlap ||
 				p.churn.BytesMax > 0 && s.BytesSent+s.BytesRecv >= p.churn.BytesMax
 			if !quiet && !spent {
 				continue
@@ -730,7 +748,7 @@ func (p *Pool) maintain(now time.Time) time.Duration {
 				continue
 			}
 			s := st.l.Stats()
-			if renew || p.churn.due(st.life, now.Sub(st.upAt), s.BytesSent+s.BytesRecv) {
+			if renew || st.stale || p.churn.due(st.life, now.Sub(st.upAt), s.BytesSent+s.BytesRecv) {
 				reason := "churn"
 				if renew {
 					// The next lane's idle time runs from here. So does this
@@ -825,7 +843,7 @@ func (p *Pool) sampleThrottle(now time.Time, live int) int {
 		sumUp += u
 		sumDown += d
 	}
-	if first {
+	if first || p.windows.held > 0 { // the throttle rests during a try of the windows (see throttle.disturbed)
 		return p.thr.extra
 	}
 	rates := down
@@ -1213,14 +1231,9 @@ func (p *Pool) refreshScheduler() {
 	}
 }
 
-// receiveQueue is how long a queue the lanes' windows leave room for beyond the path itself. Without one
-// a radio link, which delivers in bursts, runs dry between them; a longer one is more than the queue of a
-// home line holds.
-const receiveQueue = 20 * time.Millisecond
-
 // fitWindows shares one receive window among the lanes, so that the node can't have more on its way than
-// the path and a short queue hold, however many lanes there are. It returns how long until it wants to
-// be called again.
+// the path and a queue of limitQueue hold, however many lanes there are. Without that queue a radio link,
+// which delivers in bursts, runs dry between them. It returns how long until it wants to be called again.
 //
 // The lanes' own congestion control should see to that, but BBR doesn't: it sends up to twice what the
 // path holds, and nearly three times while a lane starts. Behind a line whose queue is short, every such
@@ -1230,7 +1243,10 @@ const receiveQueue = 20 * time.Millisecond
 //
 // The rate is a setting and not measured. A window worked out from what arrives also decides what
 // arrives, and shrinks step by step once a round trip is longer than expected.
-func (p *Pool) fitWindows() time.Duration {
+//
+// Somebody else's download takes what the session leaves of the line. Where that shows, the lanes offer all they can
+// (see windowTrial).
+func (p *Pool) fitWindows(now time.Time) time.Duration {
 	if p.cfg.ReceiveRate <= 0 {
 		return time.Hour
 	}
@@ -1251,19 +1267,85 @@ func (p *Pool) fitWindows() time.Duration {
 	if rtt == 0 {
 		return windowRetry // no lane has measured the path yet
 	}
-	total := p.cfg.ReceiveRate * (rtt + receiveQueue).Seconds()
 	next := time.Hour
+	if p.lookAtLine(now, up) {
+		next = windowRetry
+	}
+	each := int(p.cfg.ReceiveRate*(rtt+limitQueue).Seconds()) / len(up)
+	less := each < lane.MaxReceiveWindow
+	if !p.windows.on {
+		each = math.MaxInt
+	}
+	p.fits = false
 	for _, st := range up {
-		if !st.l.SetReceiveWindow(int(total) / len(up)) {
+		can, done := st.l.SetReceiveWindow(each)
+		p.fits = p.fits || can && less
+		if !done {
 			next = windowRetry
+			if p.windows.on {
+				p.queue.sure = 0 // a window that is still coming down explains a queue
+			}
 		}
 	}
 	return next
 }
 
+// lookAtLine has p.queue judge the round trips of the lanes that have delivered since the last look, and p.windows
+// what they delivered. It reports whether the session is busy enough for another look in windowRetry.
+func (p *Pool) lookAtLine(now time.Time, lanes []*laneState) (busy bool) {
+	since := now.Sub(p.looked)
+	if since < windowRetry {
+		return p.lookBusy
+	}
+	p.looked = now
+	var got, sent uint64
+	var rtt time.Duration
+	var stale bool
+	for _, st := range lanes {
+		stale = stale || st.stale
+		s := st.l.Stats()
+		if s.DataRecv > st.lookedAt[0] && !st.moved {
+			got += s.DataRecv - st.lookedAt[0]
+			p.queue.lane(now, st.l.BaseRTT())
+			rtt = shorter(rtt, st.l.RTT())
+		}
+		sent += s.DataSent - st.lookedAt[1]
+		st.lookedAt = [2]uint64{s.DataRecv, s.DataSent}
+	}
+	was := p.lookBusy
+	p.lookBusy = float64(got) >= windowBusy*min(since, activeTick).Seconds()
+	if !p.fits {
+		return p.lookBusy // there are no windows to try
+	}
+	// It was busy all along, and not with an upload, which windows have nothing to do with.
+	whole := p.lookBusy && was && since <= 3*windowRetry && got > sent
+	if whole {
+		p.queue.stretch(now, rtt, limitQueue)
+	} else {
+		p.queue.sure = 0
+	}
+	did, held, free := p.windows.step(now, float64(got), since, whole, p.queue.deep(now), stale)
+	if did == windowsStay {
+		return p.lookBusy
+	}
+	if did != windowsCost {
+		p.thr.disturbed(now)
+	}
+	for _, st := range lanes {
+		st.stale = did == windowsOpen
+	}
+	p.log.Debug("windows "+did.String(), "fitted_mbit", held*8/1e6, "open_mbit", free*8/1e6,
+		"rtt", rtt, "nearest", p.queue.nearest, "until", p.windows.until.Sub(now))
+	return p.lookBusy
+}
+
 // windowRetry is how soon fitWindows runs again while it waits for a round trip or for a lane's window
-// to come down.
+// to come down, or while a transfer runs.
 const windowRetry = 100 * time.Millisecond
+
+// windowBusy is how many bytes a second make a transfer: about 1 Mbit/s, since beside enough others in a deep
+// queue a session with fitted windows gets only a few.
+const windowBusy = 128 << 10
 
 // flushPending sends what waited for a lane. A held keepalive goes too when
 // the lane was opened for it.

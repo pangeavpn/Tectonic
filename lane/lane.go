@@ -1020,39 +1020,40 @@ func (l *Lane) BaseRTT() time.Duration {
 }
 
 const (
-	// MinReceiveWindow is the least a lane is ever told to offer (see SetReceiveWindow).
+	// MinReceiveWindow and MaxReceiveWindow are the least and the most a lane is ever told to offer (see
+	// SetReceiveWindow).
 	MinReceiveWindow = 256 << 10
-	maxReceiveWindow = 4 << 20
+	MaxReceiveWindow = 4 << 20
 	// windowStep is how often a lane's window may come down, by a third at most. What the peer has sent
 	// into the old window is still arriving, and a buffer already too small for it would drop some.
 	windowStep = 100 * time.Millisecond
 )
 
 // SetReceiveWindow holds what the peer may have in flight on this lane to about n bytes, from
-// MinReceiveWindow up. A window lower than the last one is reached in steps, so call it again until it
-// returns true. It does nothing, and returns true, where the system doesn't allow it and on a lane
-// through a CDN, whose connection ends there. Calls must not overlap.
-func (l *Lane) SetReceiveWindow(n int) bool {
+// MinReceiveWindow up. A window lower than the last one is reached in steps, so call it again until it is
+// done. It can't where the system doesn't allow it, and on a lane through a CDN, whose connection ends
+// there. Calls must not overlap.
+func (l *Lane) SetReceiveWindow(n int) (can, done bool) {
 	if _, ws := l.conn.(*wsConn); ws || l.rc == nil || l.noWindow {
-		return true
+		return false, true
 	}
 	now := time.Now()
 	set, done := nextWindow(l.window, n, now.Sub(l.windowAt))
 	if set == l.window {
-		return done
+		return true, done
 	}
 	if !setReceiveWindow(l.rc, set) {
 		l.noWindow = true
-		return true
+		return false, true
 	}
 	l.window, l.windowAt = set, now
-	return done
+	return true, done
 }
 
 // nextWindow is the window to offer now on the way from cur, offered for since, to want, and whether that
 // is the last step. cur is zero while the kernel still sizes the window.
 func nextWindow(cur, want int, since time.Duration) (next int, done bool) {
-	want = min(max(want, MinReceiveWindow), maxReceiveWindow)
+	want = min(max(want, MinReceiveWindow), MaxReceiveWindow)
 	switch d := want - cur; {
 	case cur > 0 && max(d, -d) < cur/8:
 		// Small changes are not worth a system call, and each would show on the wire.

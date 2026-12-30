@@ -239,7 +239,8 @@ type Config struct {
 	// ReceiveRate, in bytes a second, is for a client that stays on one line and knows how fast that
 	// line is: the lanes then offer the node no more window than the rate and a short queue fill, which
 	// keeps the line from dropping what doesn't fit, and the node no longer holds a Redundant session
-	// below what the path delivers. Zero leaves the windows to the kernel. Only for Linux with
+	// below what the path delivers. While somebody else's download or upload takes the session its place on
+	// the line, they offer all they can. Zero leaves the windows to the kernel. Only for Linux with
 	// CAP_NET_ADMIN: elsewhere the windows stay as they are and nothing bounds the queue.
 	ReceiveRate float64
 	Logger      *slog.Logger

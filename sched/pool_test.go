@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,10 @@ type fakeLane struct {
 	stats       lane.Stats
 	suspect     atomic.Bool
 	window      atomic.Int64
+	queue       atomic.Int64 // added to its round trip
+	coming      atomic.Bool  // its window is still coming down
+	unfit       atomic.Bool  // its window can't be set
+	sends       atomic.Bool  // what it receives is for an upload of ten times as much
 
 	welcomed     chan struct{}
 	welcomedOnce sync.Once
@@ -91,12 +96,15 @@ func (l *fakeLane) Stats() lane.Stats {
 	defer l.mu.Unlock()
 	return l.stats
 }
-func (l *fakeLane) RTT() time.Duration        { return 10 * time.Millisecond }
+func (l *fakeLane) RTT() time.Duration        { return 10*time.Millisecond + time.Duration(l.queue.Load()) }
 func (l *fakeLane) BaseRTT() time.Duration    { return 10 * time.Millisecond }
 func (l *fakeLane) SetPlanner(*shape.Planner) {}
-func (l *fakeLane) SetReceiveWindow(n int) bool {
+func (l *fakeLane) SetReceiveWindow(n int) (can, done bool) {
+	if l.unfit.Load() {
+		return false, true
+	}
 	l.window.Store(int64(n))
-	return true
+	return true, !l.coming.Load()
 }
 func (l *fakeLane) isDone() bool {
 	select {
@@ -130,6 +138,9 @@ func (l *fakeLane) carry(n uint64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.stats.DataRecv += n
+	if l.sends.Load() {
+		l.stats.DataSent += 10 * n
+	}
 }
 
 // fakeDialer hands out fakeLanes and lets the test see each request.
@@ -361,7 +372,7 @@ func offered(t *testing.T, want int64, lanes ...*fakeLane) {
 // many there are, and each asks the node to stand its own send limit down.
 func TestPoolSharesOneReceiveWindow(t *testing.T) {
 	const rate = 30e6
-	total := int64(rate * (10*time.Millisecond + receiveQueue).Seconds()) // a fake lane's round trip is 10 ms
+	total := int64(rate * (10*time.Millisecond + limitQueue).Seconds()) // a fake lane's round trip is 10 ms
 	d := newFakeDialer()
 	d.welcome = 1
 	p := newTestPool(t, d, PoolConfig{ReceiveRate: rate, BaseLanes: 3})
@@ -378,6 +389,255 @@ func TestPoolSharesOneReceiveWindow(t *testing.T) {
 	if n := p.Stats().Lanes; n != 3 {
 		t.Fatalf("%d lanes, want 3", n)
 	}
+}
+
+// eventually waits for what is to happen.
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for end := time.Now().Add(10 * time.Second); !ok(); time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("waited 10 s: %s", what)
+		}
+	}
+}
+
+// windowPool is a pool that knows its line, for a test that plays downloads to its receive windows.
+type windowPool struct {
+	*Pool
+	t *testing.T
+	d *fakeDialer
+}
+
+const windowPoolRate = 30e6
+
+func newWindowPool(t *testing.T, lanes int, churn Churn) (p *windowPool, up []*fakeLane) {
+	d := newFakeDialer()
+	d.welcome = 1
+	p = &windowPool{newTestPool(t, d, PoolConfig{ReceiveRate: windowPoolRate, BaseLanes: lanes, Churn: churn}), t, d}
+	for range lanes {
+		up = append(up, d.next(t))
+	}
+	offered(t, p.fitted(lanes), up...)
+	return p, up
+}
+
+// fitted is what each of so many lanes offers with fitted windows. A fake lane's round trip is 10 ms.
+func (p *windowPool) fitted(lanes int) int64 {
+	return int64(windowPoolRate*(10*time.Millisecond+limitQueue).Seconds()) / int64(lanes)
+}
+
+// do runs f in the pool.
+func (p *windowPool) do(f func()) {
+	done := make(chan struct{})
+	p.post(func() { f(); close(done) })
+	<-done
+}
+
+// download goes through secs of one that gets part of the line, and returns whether the windows are fitted then. The
+// pool's own looks are over from the first on: its clock is behind.
+func (p *windowPool) download(secs int, part float64, lanes ...*fakeLane) (fitted bool) {
+	p.do(func() {
+		now := p.looked
+		for range 10 * secs {
+			for _, l := range lanes {
+				l.carry(uint64(part * windowPoolRate * windowRetry.Seconds() / float64(len(lanes))))
+			}
+			now = now.Add(windowRetry)
+			p.fitWindows(now)
+		}
+		fitted = p.windows.on
+	})
+	return fitted
+}
+
+// replaced takes the lanes that take over from old, and waits until those are gone.
+func (p *windowPool) replaced(old ...*fakeLane) (up []*fakeLane) {
+	p.t.Helper()
+	for range old {
+		l := p.d.next(p.t)
+		if l.req.Reason != "churn" {
+			p.t.Fatalf("lane dialed for %q, want churn", l.req.Reason)
+		}
+		up = append(up, l)
+	}
+	for _, l := range old {
+		eventually(p.t, "the old lanes retire", l.wasRetired)
+	}
+	return up
+}
+
+// Fitted windows cost a session its place beside somebody else's download. Opening them doesn't bring that back, so
+// the lanes are replaced too, each once.
+func TestPoolOpensItsReceiveWindowsBesideADownload(t *testing.T) {
+	p, old := newWindowPool(t, 2, Churn{Overlap: 20 * time.Millisecond})
+	if !p.download(60, 0.85, old...) {
+		t.Fatal("windows opened in a download that has the line to itself")
+	}
+	if p.download(10, 0.5, old...) {
+		t.Fatal("windows still fitted in a download that gets half the line")
+	}
+	offered(t, math.MaxInt, old...)
+	up := p.replaced(old...)
+	offered(t, math.MaxInt, up...)
+	if p.download(20, 0.75, up...) {
+		t.Fatal("windows fitted again although the session got more without")
+	}
+	p.do(func() {
+		if !p.windows.costs || p.windows.held != 0 {
+			t.Errorf("the try showed nothing: %+v", p.windows)
+		}
+		for st := range p.lanes {
+			if st.stale {
+				t.Error("a new lane is to be replaced as well")
+			}
+		}
+	})
+	select {
+	case l := <-p.d.lanes:
+		t.Fatalf("one more lane dialed for %q", l.req.Reason)
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// Twice the lanes get more beside others, or where each is capped. That says nothing about the windows, so what the
+// session gets doesn't count until the old ones are gone. They go soon, even if they still carry something.
+func TestPoolDoesNotCountReplacedLanes(t *testing.T) {
+	p, old := newWindowPool(t, 1, Churn{Overlap: time.Minute, MaxOverlap: time.Hour})
+	if p.download(10, 0.5, old...) {
+		t.Fatal("windows still fitted in a download that gets half the line")
+	}
+	up := p.d.next(t)
+	offered(t, math.MaxInt, up)
+	p.download(20, 0.75, old[0], up)
+	p.do(func() {
+		if p.windows.held == 0 {
+			t.Errorf("the try was judged with the old lane: %+v", p.windows)
+		}
+		for st := range p.lanes {
+			st.handoverAt = time.Now().Add(time.Second/2 - windowOverlap)
+		}
+	})
+	if old[0].wasRetired() {
+		t.Fatal("the old lane was retired before windowOverlap")
+	}
+	eventually(t, "the old lane retires", old[0].wasRetired)
+	if p.download(15, 0.5, up) != true {
+		t.Fatal("windows open although the session got no more without the old lane")
+	}
+}
+
+// Where windows can't be set, or are as large as they get, there is nothing to try, and no reason for new lanes.
+func TestPoolTriesNoWindowsThatMakeNoDifference(t *testing.T) {
+	for _, unfit := range []bool{true, false} {
+		rate := windowPoolRate
+		if !unfit {
+			rate = 5 * lane.MaxReceiveWindow / (10*time.Millisecond + limitQueue).Seconds()
+		}
+		d := newFakeDialer()
+		d.welcome = 1
+		p := &windowPool{newTestPool(t, d, PoolConfig{ReceiveRate: rate, BaseLanes: 1}), t, d}
+		l := d.next(t)
+		l.unfit.Store(unfit)
+		eventually(t, "the pool finds out", func() (known bool) {
+			p.do(func() { known = !p.looked.IsZero() && !p.fits })
+			return known
+		})
+		p.download(60, 0.5*rate/windowPoolRate, l)
+		p.do(func() {
+			if p.windows.holds != 0 {
+				t.Errorf("windows tried to no purpose: %+v", p.windows)
+			}
+		})
+	}
+}
+
+// Beside enough others in a long queue a session with fitted windows gets a few Mbit/s, and that is a transfer too.
+// Without the queue it is a stream, which wants no more. While a window is still coming down the queue is the
+// session's own.
+func TestPoolOpensTheReceiveWindowOfASlowTransfer(t *testing.T) {
+	p, up := newWindowPool(t, 1, Churn{})
+	if !p.download(20, 0.05, up...) {
+		t.Fatal("windows opened for a stream")
+	}
+	up[0].queue.Store(int64(120 * time.Millisecond))
+	up[0].coming.Store(true)
+	if !p.download(20, 0.05, up...) {
+		t.Fatal("windows opened for a queue of the session's own")
+	}
+	up[0].coming.Store(false)
+	if p.download(3, 0.05, up...) {
+		t.Fatal("windows still fitted in a long queue")
+	}
+}
+
+// A try and the throttle's probe both add lanes and see what comes of it. The one must not take the other's gain for
+// its own.
+func TestPoolEndsAProbeWhenItsWindowsOpen(t *testing.T) {
+	p, up := newWindowPool(t, 1, Churn{})
+	p.do(func() { p.thr.probing, p.thr.extra = true, 1 })
+	if p.download(10, 0.5, up...) {
+		t.Fatal("windows still fitted in a download that gets half the line")
+	}
+	p.do(func() {
+		if p.thr.probing || p.thr.extra != 0 || !p.thr.nextProbe.After(time.Now()) {
+			t.Errorf("the probe goes on: %+v", p.thr)
+		}
+		// The new lanes are uneven at first. That is no reason to close one while the try goes on, or the session is
+		// measured with fewer lanes than before, and none to open one.
+		p.thr.extra, p.thr.nextProbe = 1, time.Time{}
+		p.lastSample = time.Now()
+		for range 10 {
+			for st := range p.lanes {
+				st.l.(*fakeLane).carry(1 << 20)
+			}
+			if extra := p.sampleThrottle(p.lastSample.Add(sampleEvery), 1); extra != 1 || p.thr.probing {
+				t.Errorf("%d extra lanes during a try, probing %v", extra, p.thr.probing)
+			}
+		}
+	})
+}
+
+// The queue of the session's own upload is long, and little comes back. No window has to do with that.
+func TestPoolOpensNoWindowsForAnUpload(t *testing.T) {
+	p, up := newWindowPool(t, 1, Churn{})
+	up[0].queue.Store(int64(120 * time.Millisecond))
+	up[0].sends.Store(true)
+	if !p.download(20, 0.05, up...) {
+		t.Fatal("windows opened for an upload")
+	}
+	up[0].sends.Store(false)
+	if p.download(10, 0.05, up...) {
+		t.Fatal("windows still fitted in a long queue")
+	}
+}
+
+// A try that is over, or a new network, leaves nothing behind: no lane that is still to be replaced for it.
+func TestPoolDropsATryThatIsOver(t *testing.T) {
+	p, _ := newWindowPool(t, 1, Churn{})
+	begin := func() {
+		p.windows.turn(false)
+		p.windows.held, p.windows.began = 1, time.Now()
+	}
+	p.do(func() {
+		begin()
+		for st := range p.lanes {
+			st.stale = true
+		}
+		p.fitWindows(p.windows.began.Add(windowTry + time.Second))
+		for st := range p.lanes {
+			if !p.windows.on || st.stale {
+				t.Errorf("windows fitted %v, a lane to be replaced %v", p.windows.on, st.stale)
+			}
+		}
+		begin()
+		p.queue.nearest, p.queue.until = time.Millisecond, time.Now().Add(time.Hour)
+	})
+	p.NetworkChanged()
+	p.do(func() {
+		if !p.windows.on || p.queue.deep(time.Now()) {
+			t.Error("the try, or the queue, goes on on another network")
+		}
+	})
 }
 
 func TestPoolLeavesTheReceiveWindowAloneWithoutARate(t *testing.T) {

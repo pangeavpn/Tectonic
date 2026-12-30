@@ -20,7 +20,7 @@ func TestReceiveWindowComesDownInSteps(t *testing.T) {
 		{"a small change is none", mb, mb + mb/10, false, mb, true},
 		{"nor a small one down", mb, mb - mb/10, true, mb, true},
 		{"never below the least", mb / 3, 1, false, MinReceiveWindow, true},
-		{"never above the most", mb, 64 * mb, false, maxReceiveWindow, true},
+		{"never above the most", mb, 64 * mb, false, MaxReceiveWindow, true},
 	} {
 		since := windowStep
 		if c.soon {
@@ -34,7 +34,7 @@ func TestReceiveWindowComesDownInSteps(t *testing.T) {
 
 // It always gets there.
 func TestReceiveWindowReachesWhatIsAsked(t *testing.T) {
-	cur := maxReceiveWindow
+	cur := MaxReceiveWindow
 	for range 10 {
 		next, done := nextWindow(cur, MinReceiveWindow, windowStep)
 		if cur = next; done {

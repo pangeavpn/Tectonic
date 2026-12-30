@@ -95,7 +95,7 @@ func setReceiveWindow(rc syscall.RawConn, n int) bool {
 	if cerr := rc.Control(func(fd uintptr) {
 		// The kernel doubles n for its own bookkeeping, and with its default tcp_adv_win_scale offers
 		// half of the result. An earlier window clamp would still hold, so that goes first.
-		if err = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_WINDOW_CLAMP, 2*maxReceiveWindow); err == nil {
+		if err = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_WINDOW_CLAMP, 2*MaxReceiveWindow); err == nil {
 			err = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, n)
 		}
 	}); cerr != nil {
